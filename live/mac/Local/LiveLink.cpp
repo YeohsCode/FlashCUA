@@ -103,7 +103,7 @@ void LiveLink::infer() {
         used = f.number;
         const auto instruction = request, user = pending;
         std::ostringstream stamp;
-        if (inputDone) stamp << "Taken " << std::fixed << std::setprecision(2)
+        if (inputDone > 0) stamp << "Taken " << std::fixed << std::setprecision(2)
                              << (f.captured - inputDone) / 1000 << " s after the last action. ";
         else if (model.grid() && !lastInput) stamp << "No keyboard or mouse input has been sent for this task. ";
         if (f.x != UINT16_MAX) stamp << "Pointer: "
@@ -163,7 +163,7 @@ void LiveLink::infer() {
         }
         pending.clear();
         feedback.clear();
-        if (name == "done" && (!lastInput || !inputDone || acknowledged < lastInput)) {
+        if (name == "done" && (!lastInput || inputDone <= 0 || acknowledged < lastInput)) {
             log("{\"stuck\":true}");
             running = false;
             std::cerr << "Stopped: completion without acknowledged input\n";
@@ -196,7 +196,7 @@ void LiveLink::infer() {
         std::cerr << "frame=" << used << " latest=" << latest.number << " step=" << issued
                   << " event=" << name << " latency_ms=" << int(sent - t)
                   << " elapsed_ms=" << int(sent - started) << " resyncs=" << resyncs
-                  << " since_input_ms=" << (inputDone ? int(f.captured - inputDone) : -1) << '\n';
+                  << " since_input_ms=" << (inputDone > 0 ? int(f.captured - inputDone) : -1) << '\n';
         if (name == "done" || name == "fail" || name == "answer") running = false;
     }
     model.clear();

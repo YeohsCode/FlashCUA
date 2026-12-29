@@ -47,7 +47,7 @@ class Inference {
                 char piece[1024];
                 int n = llama_token_to_piece(vocab, tokens[i], piece, sizeof(piece), 0, true);
                 if (n < 0) throw runtime_error("Invalid input token");
-                decoded.append(piece, n);
+                decoded.append(piece, size_t(n));
             }
             if (decoded.find(words) == string::npos) throw runtime_error("User request lost after image encoding");
             std::cerr << "Confirmed user turn after vision, tail_tokens=" << len << '\n';
@@ -169,7 +169,7 @@ inline string Inference::inspect(const Frame &frame, const string &request, cons
         char buf[128];
         int n = llama_token_to_piece(vocab, token, buf, sizeof(buf), 0, false);
         if (n < 0) break;
-        verdict.append(buf,n);
+        verdict.append(buf, size_t(n));
         if (verdict == "ALLOW" || verdict == "WRONG_FOCUS" || verdict == "UNSAFE" || verdict == "UNVERIFIED") break;
         auto one = llama_batch_get_one(&token, 1);
         llama_pos pos[] = {position, position, position, 0};
@@ -229,11 +229,11 @@ inline string Inference::decide(const Frame &frame, const string &request, const
         int n = llama_token_to_piece(vocab, token, buf, sizeof(buf), 0, true);
         if (n < 0) throw runtime_error("Unable to decode generated token");
         if (ready) {
-            action.append(buf, n);
+            action.append(buf, size_t(n));
             if (label && i > 80 && action.find("«") == string::npos) throw runtime_error("Missing event after action label");
         }
         else {
-            tail.append(buf, n);
+            tail.append(buf, size_t(n));
             if (tail.find("</think>") != string::npos) { ready = true; tail.clear(); }
             if (tail.size() > 8) tail.erase(0, tail.size() - 8);
         }

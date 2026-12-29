@@ -32,7 +32,7 @@ public:
         for (auto b : random) { key += digits[b >> 4]; key += digits[b & 15]; }
         setenv("LIVE_BIND", "127.0.0.1", 1);
         setenv("LIVE_KEY", key.c_str(), 1);
-        const auto port = 49152 + arc4random_uniform(16384);
+        const auto port = uint16_t(49152 + arc4random_uniform(16384));
         listener = ln_listen(port);
         if (!listener) throw runtime_error("Cannot start local listener");
         const string address = "127.0.0.1:" + std::to_string(port);

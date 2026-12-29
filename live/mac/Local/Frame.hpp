@@ -99,12 +99,12 @@ public:
             const int tile = film ? p[5] : readLE<uint16_t>(p + 4);
             if (tile < 1 || w % tile || h % tile) return false;
             const int cols = w / tile, total = cols * (h / tile);
-            const size_t begin = header + (total + 7) / 8;
+            const size_t begin = header + (size_t(total) + 7) / 8;
             if (length <= begin) return false;
             Bytes changed;
             const uint8_t *src = p + begin;
             const size_t size = length - begin;
-            const int row = tile * 3;
+            const size_t row = size_t(tile) * 3;
             if (film) {
                 if (p[4]) { avcodec_free_context(&codec); sequence = 0; }
                 if ((whole && !p[4]) || readLE<uint16_t>(p + 6) != sequence++) return false;
@@ -114,11 +114,11 @@ public:
             }
             if (!whole) *out = *previous.rgb;
             size_t count = 0;
-            auto selected = [&](int i) { return p[header + (i >> 3)] & (1 << (i & 7)); };
+            auto selected = [&](int i) { return p[header + (size_t(i) >> 3)] & (1 << (i & 7)); };
             for (int i = 0; i < total; ++i) count += !!selected(i);
             if (!film) {
                 if (count != readLE<uint32_t>(p + 8)) return false;
-                const size_t expected = count * tile * row;
+                const size_t expected = count * size_t(tile) * row;
                 if (readLE<uint16_t>(p + 6) & 1) {
                     changed.resize(expected);
                     if (!inflateTo(src, size, changed)) return false;
@@ -127,8 +127,8 @@ public:
             }
             if (whole && count != size_t(total)) return false;
             for (int i = 0; i < total; ++i) if (selected(i)) {
-                int offset = (i / cols * w + i % cols) * row;
-                for (int y = 0; y < tile; ++y, offset += w * 3) {
+                size_t offset = size_t(i / cols * w + i % cols) * row;
+                for (int y = 0; y < tile; ++y, offset += size_t(w) * 3) {
                     std::memcpy(out->data() + offset, film ? src + offset : src, row);
                     if (!film) src += row;
                 }
