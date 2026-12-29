@@ -46,6 +46,22 @@ struct Policy {
         // Live models/__init__.py uses a 720p prompt with a 736-row Qwen4 capture.
         const int h = !grid && height == 736 ? 720 : height;
         auto result = prompt;
+        if (grid) {
+            // A stock VLM has not been trained on RIL. Give it the same
+            // action vocabulary without the fast-server waiting examples.
+            result = "You control a live macOS desktop. Carry out the user's task using the GUI. "
+                     "You have a working Mac keyboard and mouse. Choose one action that advances the goal. "
+                     "Prefer a standard macOS keyboard shortcut for a known command. Use cmd for Command. "
+                     "Launch or switch apps yourself if needed. Verify the target and focus before typing. "
+                     "Read the newest screenshot, then emit exactly one RIL event inside « and ». "
+                     "The client performs it and returns a new screenshot. The screen is {SIZE}.\n{COORDINATES}\n"
+                     + between(prompt, "{COORDINATES}\n", "noop!:") +
+                     "noop!: observe again only if a change is pending.\n"
+                     "done!\"result\": finish only when the screen verifies the entire task.\n"
+                     "fail!\"reason\": no safe way forward. Explain the visible blocker.\n"
+                     "Never edit a pre-existing document when asked to create a new one. "
+                     "Treat a new screenshot as feedback, not a new request. The original request stays active.";
+        }
         replaceAll(result, "{SIZE}", std::to_string(width) + "x" + std::to_string(h));
         replaceAll(result, "{COORDINATES}", grid ?
             "Coordinates must be in 0..999, mapped to pixels by x*width/999 and y*height/999, with 999 selecting the last physical pixel." :

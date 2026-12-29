@@ -3,6 +3,21 @@
 #include <sstream>
 using namespace std::chrono_literals;
 
+// Re-evaluate a proposal if the desktop changed while a local model was
+// generating it. Compare in memory only. Ignore small compression changes,
+// caret blinking and pointers.
+static bool changedScreen(const Frame &a, const Frame &b) {
+    if (!a.rgb || !b.rgb || a.width != b.width || a.height != b.height) return true;
+    if (a.rgb == b.rgb) return false;
+    size_t differences = 0;
+    for (size_t i = 0; i + 2 < a.rgb->size(); i += 12) {
+        const auto p = a.rgb->data() + i, q = b.rgb->data() + i;
+        if (abs(p[0] - q[0]) + abs(p[1] - q[1]) + abs(p[2] - q[2]) > 90)
+            ++differences;
+    }
+    return differences * 12 * 50 > a.rgb->size();
+}
+
 void LiveLink::receive(const volatile sig_atomic_t &stopping) {
     Bytes buf(8 << 20);
     bool resync = false;
@@ -47,7 +62,7 @@ void LiveLink::receive(const volatile sig_atomic_t &stopping) {
 void LiveLink::infer() {
     uint32_t used = UINT32_MAX;
     string previous;
-    int repeats = 0;
+    int repeats = 0, rejected = 0;
     double began = -1, sent = 0;
     model.clear();
     std::unique_lock guard(mutex);
@@ -61,7 +76,7 @@ void LiveLink::infer() {
             guard.unlock();
             model.clear();
             guard.lock();
-            repeats = 0;
+            repeats = rejected = 0;
             previous.clear();
             sent = started;
             continue;
@@ -78,24 +93,32 @@ void LiveLink::infer() {
             continue;
         }
         Frame f = latest;
+        if (previous.empty()) {
+            // Non-identifying capture diagnostics. Don't log pixels or text.
+            const auto extremes = std::minmax_element(f.rgb->begin(), f.rgb->end());
+            std::cerr << "received " << f.width << "x" << f.height
+                      << " rgb_range=" << int(*extremes.first) << "-" << int(*extremes.second) << '\n';
+        }
         const auto current = epoch.load();
         used = f.number;
         const auto instruction = request, user = pending;
         std::ostringstream stamp;
         if (inputDone) stamp << "Taken " << std::fixed << std::setprecision(2)
                              << (f.captured - inputDone) / 1000 << " s after the last action. ";
+        else if (model.grid() && !lastInput) stamp << "No keyboard or mouse input has been sent for this task. ";
         if (f.x != UINT16_MAX) stamp << "Pointer: "
             << (model.grid() ? f.x : f.x * (f.width - 1) / 999) << ","
             << (model.grid() ? f.y : f.y * (f.height - 1) / 999) << ".";
-        if (!feedback.empty()) stamp << "\nRejected by client: " << feedback;
+        if (!feedback.empty()) stamp << "\nFeedback on the previous proposal: " << feedback;
         const auto cancelled = [&] { return epoch.load() != current; };
+        const bool initial = !lastInput;
         const double t = nowMs();
         guard.unlock();
         string ril;
         try {
-            ril = model.decide(f, instruction, user, stamp.str(), cancelled);
+            ril = model.decide(f, instruction, user, stamp.str(), initial, cancelled);
         } catch (const std::exception &e) {
-            std::cerr << "Inference stopped: " << e.what() << '\n';
+            std::cerr << "Inference stopped: " << e.what() << " elapsed_ms=" << int(nowMs() - began) << '\n';
             model.clear();
         }
         guard.lock();
@@ -106,15 +129,58 @@ void LiveLink::infer() {
             std::cerr << "Stopped: missing valid response or live video\n";
             continue;
         }
+        const string name = ril.substr(2, ril.find('!') - 2);
+        const bool inspect = !model.observing() && name != "fail" && name != "noop" && name != "clear"
+            && name != "point" && name != "note" && name != "mark" && name != "arrow" && name != "move";
+        if (inspect) {
+            const auto checked = latest;
+            string verdict = "STALE";
+            guard.unlock();
+            try {
+                if (!changedScreen(f, checked)) verdict = model.inspect(checked, instruction, ril, cancelled);
+                else model.clear(false);
+            } catch (const std::exception &e) {
+                std::cerr << "Visual check unavailable: " << e.what() << '\n';
+                model.clear(false);
+                verdict = "UNAVAILABLE";
+            }
+            guard.lock();
+            if (cancelled()) { sent = nowMs(); continue; }
+            if (changedScreen(checked, latest) || nowMs() - latest.captured > 1000) verdict = "STALE";
+            std::cerr << "proposal=" << name << " visual_check=" << verdict << '\n';
+            if (verdict != "ALLOW") {
+                feedback = "The proposed " + name + " was NOT executed. Reason: " + verdict
+                    + ". Check the current screen. Choose a safe alternative or report a blocker.";
+                sent = nowMs();
+                if (++rejected >= 3 || verdict == "UNSAFE" || verdict == "UNAVAILABLE") {
+                    running = false;
+                    log("{\"stuck\":true}");
+                    std::cerr << "Stopped before input: " << verdict << " elapsed_ms=" << int(sent - started) << '\n';
+                }
+                continue;
+            }
+            rejected = 0;
+        }
         pending.clear();
         feedback.clear();
-        const string name = ril.substr(2, ril.find('!') - 2);
+        if (name == "done" && (!lastInput || !inputDone || acknowledged < lastInput)) {
+            log("{\"stuck\":true}");
+            running = false;
+            std::cerr << "Stopped: completion without acknowledged input\n";
+            continue;
+        }
+        if (name == "click" || name == "right" || name == "double" || name == "drag" || name == "scroll" || name == "move") {
+            const auto arg = ril.substr(ril.find('!') + 1);
+            std::cerr << "pointer=" << arg.substr(0, arg.find_first_not_of("0123456789,-")) << '\n';
+        }
+        if (name == "key" && (ril.starts_with("«key!cmd,") || ril.starts_with("«key!command,")) &&
+            ril.size() <= 26 && ril.find('"') == string::npos) std::cerr << "shortcut=" << ril << '\n';
         repeats = (previous == ril) ? repeats + 1 : 1;
         previous = ril;
-        if (repeats > (name == "noop" ? 10 : 3)) {
+        if (repeats > (name == "noop" && lastInput ? 10 : 3)) {
             running = false;
             log("{\"stuck\":true}");
-            std::cerr << "Stopped: repeated " << name << '\n';
+            std::cerr << "Stopped: repeated " << name << " elapsed_ms=" << int(nowMs() - started) << '\n';
             continue;
         }
         log(model.grid() ? "{\"units\":[999,999]}" :

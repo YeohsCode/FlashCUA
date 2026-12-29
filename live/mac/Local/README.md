@@ -28,16 +28,39 @@ Python server loop and NVIDIA inference engine on this Mac. It reads
 as text. The client sends the same continuous HEVC and tile stream over
 Live's loopback transport. The endpoint decodes it in memory, chooses
 the latest acknowledged frame for each decision and generates one complete
-event through llama.cpp and the matching multimodal projector. It sends
-the model's response back to the client over the Live wire protocol.
+event through llama.cpp and the matching multimodal projector. The panel
+is the only place to submit a request. There are no command-line tasks.
 
 Differences from the published GPU setup include quantized GGUF weights,
 Metal, a minimum of 1,024 visual tokens as recommended by libmtmd, a
-32,768-token context, text history after the context fills, disabled
-reasoning, full-event delivery and a repeat limit. There is no speculative
-prefill or token-by-token typing. Qwen4 uses pixels, while the older Qwen
-vision fallback uses normalized coordinates. Record the exact weights
-with each result. Performance applies only to that configuration.
+32,768-token context, full-event delivery and a repeat limit. There is no
+speculative prefill or token-by-token typing. Qwen4 uses the upstream
+low-effort format and pixel coordinates. The stock Qwen3.6 fallback uses
+normalized coordinates, a shorter description of the same RIL commands
+and an action label before the event with thinking off. Only the event
+is sent to the client. Record the exact weights with each result.
+Performance applies only to that configuration.
+
+## Screen checks
+
+Set `LIVE_OBSERVE_ONLY=1` on LiveMetal to limit the model to the answer and
+failure events. This is useful for checking screen recognition from the
+panel, independently of the ability to operate an application.
+
+In control mode, the first event cannot claim success. For desktop inputs
+and completion claims, the same local model checks a fresh screen again
+with the task and recent event history in a cleared context. The check
+may approve or reject a proposal. It cannot generate actions. A change
+affecting over two percent of sampled pixels invalidates the proposal.
+The next decision uses the current screen and recent text history. The
+session stops on three successive rejections, an unsafe verdict or an
+unavailable check. A wait receipt does not reset the time since input.
+
+These checks can miss small focus changes and misclassify an application.
+They add inference time. They have no access to a window identity or an
+application's internal state. Keep the shared display free of concurrent
+editing and stop the run if the active window is unexpected. A green mark
+on the panel is not independent proof of completion.
 
 ## Preserve the client's privacy permissions
 
@@ -84,6 +107,6 @@ The listener binds to 127.0.0.1. It creates a per-run private
 `~/live/endpoint.json` only if the path is unused, and removes its own
 unaltered file on normal termination. Interrupt the endpoint with Ctrl-C
 when finished. Stop the panel first. The log reports event names,
-acknowledgments, frame numbers and timing. It omits user text, generated
-text, credentials and images. A model's completion event is a claim.
-Verify the result by reopening the actual file in the application.
+pointer coordinates, Command shortcuts, review verdicts, acknowledgments,
+frame numbers and timing. It omits the request, typed content, model
+prose, credentials and images. Verify results in the actual application.
