@@ -1,5 +1,10 @@
 #pragma once
-#include "Inference.hpp"
+#include "Frame.hpp"
+#include <iostream>
+#include <stdexcept>
+#include <string>
+using std::string;
+using std::runtime_error;
 #include <atomic>
 #include <csignal>
 #include <condition_variable>
@@ -25,9 +30,9 @@ inline double nowMs() {
 
 // No desktop APIs here. The upstream macOS client remains the sole owner
 // of capture, RIL parsing, input delivery, the overlay and the stop key.
-struct LiveLink {
+bool changedScreen(const Frame &, const Frame &);
+struct LivePeer {
     Link *link;
-    Inference &model;
     Decoder decoder;
     Frame latest;
     std::mutex mutex;
@@ -38,7 +43,7 @@ struct LiveLink {
     uint32_t issued = 0, acknowledged = 0, lastInput = 0;
     double inputDone = 0, started = 0;
     int resyncs = 0;
-    explicit LiveLink(Link *l, Inference &m) : link(l), model(m) {}
+    explicit LivePeer(Link *l) : link(l) {}
 
     void log(const string &s) {
         ln_send(link, 133, reinterpret_cast<const uint8_t *>(s.data()), s.size());
@@ -73,7 +78,7 @@ struct LiveLink {
         std::cerr << "Typed request from Live panel, " << text.size() << " bytes\n";
     }
     void control(const string &data) {
-        Owned<json_object, json_object_put> obj(json_tokener_parse(data.c_str()), json_object_put);
+        std::unique_ptr<json_object, decltype(&json_object_put)> obj(json_tokener_parse(data.c_str()), json_object_put);
         if (!obj) return;
         auto get = [&](const char *k) { return json_object_object_get(obj.get(), k); };
         if (get("stop")) {
@@ -95,5 +100,11 @@ struct LiveLink {
         if (auto e = get("error")) feedback = json_object_get_string(e);
     }
     void receive(const volatile sig_atomic_t &stopping);
+};
+
+class Inference;
+struct LiveLink : LivePeer {
+    Inference &model;
+    LiveLink(Link *l, Inference &m) : LivePeer(l), model(m) {}
     void infer();
 };

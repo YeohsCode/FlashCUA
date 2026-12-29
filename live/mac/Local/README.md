@@ -13,6 +13,14 @@ On a shared desktop the client can switch the frontmost application. Pointer
 restoration does not isolate keystrokes. Press Esc or use the stop button
 to interrupt, then pause the panel to end capture.
 
+## Choose the inference service
+
+[LiveCPM](MiniCPM/README.md) connects this same client to the MiniCPM-o
+5.5 realtime API. Run one service at a time. LiveMetal uses local weights.
+LiveCPM transmits the bound application window to ModelBest during a task. Both
+services leave the signed client alone. The rest of this page describes
+LiveMetal.
+
 ## What is measured
 
 The upstream Swift client still owns ScreenCaptureKit, frame encoding,
@@ -92,7 +100,7 @@ codesign --verify --strict live/mac/Live.app
 For subsequent service changes, stop LiveMetal and build just the endpoint.
 
 ```console
-clang++ -std=c++20 -mmacosx-version-min=15.2 -O3 -Wall -Wextra -isystem /opt/homebrew/include live/mac/Local/main.cpp live/mac/Local/LiveLink.cpp live/net/target/release/liblivenet.a -L/opt/homebrew/lib -Wl,-rpath,/opt/homebrew/lib -lmtmd -lllama -lggml -lavcodec -lavutil -lswscale -ljson-c -lz -framework Security -framework CoreFoundation -framework SystemConfiguration -o live/mac/.build/LiveMetal
+clang++ -std=c++20 -mmacosx-version-min=15.2 -O3 -Wall -Wextra -isystem /opt/homebrew/include live/mac/Local/main.cpp live/mac/Local/LiveLink.cpp live/mac/Local/LivePeer.cpp live/net/target/release/liblivenet.a -L/opt/homebrew/lib -Wl,-rpath,/opt/homebrew/lib -lmtmd -lllama -lggml -lavcodec -lavutil -lswscale -ljson-c -lz -framework Security -framework CoreFoundation -framework SystemConfiguration -o live/mac/.build/LiveMetal
 ```
 
 Start the endpoint with the first GGUF shard and its matching visual

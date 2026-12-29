@@ -75,7 +75,7 @@ import SwiftUI
             return
         }
         if key == nil { key = StopKey { [weak self] in self?.stop() } }
-        if problem.hasPrefix("FlashCUA · Paused") || problem.hasPrefix("Allow Live") { problem = "" }
+        if problem.hasPrefix("FlashCUA · Paused") || problem.hasPrefix("Allow Live") || problem.hasPrefix("Could not capture") { problem = "" }
         let epoch = connectionEpoch
         running = true
         do { try await eyes.start(window: testWindow) }
@@ -83,8 +83,9 @@ import SwiftUI
             guard epoch == connectionEpoch else { return }
             shut()
             state = .off
+            typed = pending ?? typed
             pending = nil
-            problem = "Allow Live under Privacy & Security: Screen Recording, then start it again"
+            problem = testWindow == nil ? "Allow Live under Privacy & Security: Screen Recording, then start it again" : "Could not capture the target window. Check that it is visible and retry."
             return
         }
         guard running, state != .off, epoch == connectionEpoch else { return }
@@ -386,7 +387,11 @@ final class KeyPanel: NSPanel { override var canBecomeKey: Bool { true } }
         return p
     }
     static func run() {
-        let app = NSApplication.shared; app.setActivationPolicy(.accessory); model.testWindow = opt("window").flatMap { pid_t($0) }; model.testSound = opt("hear")
+        let app = NSApplication.shared; app.setActivationPolicy(.accessory); model.testSound = opt("hear")
+        if let argument = opt("window") {
+            guard let pid = pid_t(argument), pid > 1, pid != getpid() else { fail("Invalid --window process") }
+            model.testWindow = pid
+        }
         let p = makePanel(); let v = p.contentView!
         if opt("shots") == nil && !args.contains("--fuzz") { p.orderFrontRegardless() }; panel = p; model.start()
         if args.contains("--fuzz"), let w = model.testWindow, let i = (CGWindowListCopyWindowInfo([.optionAll], kCGNullWindowID) as? [[String: Any]])?.first(where: { $0[kCGWindowOwnerPID as String] as? pid_t == w && (($0[kCGWindowBounds as String] as? [String: Double])?["Width"] ?? 0) > 200 }), let r = CGRect(dictionaryRepresentation: i[kCGWindowBounds as String] as! CFDictionary) {

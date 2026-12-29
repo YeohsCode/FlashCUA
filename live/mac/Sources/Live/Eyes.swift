@@ -42,12 +42,26 @@ final class Eyes: NSObject, SCStreamOutput, SCStreamDelegate {
         lock.lock(); defer { lock.unlock() }
         return stream === source
     }
+    // WindowServer lists windows front to back. A hidden helper can be
+    // larger than every document. Never fall back to the user's display.
+    static func windowID(for pid: pid_t, ordered: [CGWindowID], candidates: [(id: CGWindowID, owner: pid_t?, visible: Bool, frame: CGRect)]) -> CGWindowID? {
+        let eligible = Set(candidates.filter {
+            $0.owner == pid && $0.visible && $0.frame.width > 200 && $0.frame.height > 40
+        }.map(\.id))
+        return ordered.first(where: eligible.contains)
+    }
     func start(window pid: pid_t?) async throws {
         let id = begin()
         let frame: CGRect
-        let c = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: false); let filter: SCContentFilter
+        let c = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: pid != nil); let filter: SCContentFilter
         if let pid {
-            guard let win = c.windows.filter({ $0.owningApplication?.processID == pid && $0.frame.width > 200 }).max(by: { $0.frame.width < $1.frame.width }) else { throw NSError(domain: "no window of that process", code: 1) }
+            let windows = CGWindowListCopyWindowInfo(.optionOnScreenOnly, kCGNullWindowID) as? [[String: Any]]
+            let order = windows?.compactMap { $0[kCGWindowNumber as String] as? CGWindowID } ?? []
+            let candidates = c.windows.map { ($0.windowID, $0.owningApplication?.processID, $0.isOnScreen, $0.frame) }
+            guard let chosen = Eyes.windowID(for: pid, ordered: order, candidates: candidates),
+                  let win = c.windows.first(where: { $0.windowID == chosen }) else {
+                throw NSError(domain: "No visible target window", code: 1)
+            }
             filter = SCContentFilter(desktopIndependentWindow: win); frame = win.frame
         } else {
             let main = CGMainDisplayID(); guard let d = c.displays.first(where: { $0.displayID == main }) ?? c.displays.first else { throw NSError(domain: "no display", code: 1) }
