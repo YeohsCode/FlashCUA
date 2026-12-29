@@ -119,12 +119,18 @@ void LiveLink::infer() {
         }
         log(model.grid() ? "{\"units\":[999,999]}" :
             "{\"units\":[" + std::to_string(f.width - 1) + "," + std::to_string(f.height - 1) + "]}");
+        // Match live/session.py: only real keyboard or mouse input resets
+        // elapsed time. Off-screen annotations and waits are observations.
+        if (name != "noop" && name != "point" && name != "mark" && name != "note" &&
+            name != "arrow" && name != "clear" && name != "done" && name != "fail" && name != "answer")
+            lastInput = issued + 1;
         transmit(f, ril);
         model.remember(ril);
         sent = nowMs();
         std::cerr << "frame=" << used << " latest=" << latest.number << " step=" << issued
                   << " event=" << name << " latency_ms=" << int(sent - t)
-                  << " elapsed_ms=" << int(sent - started) << " resyncs=" << resyncs << '\n';
+                  << " elapsed_ms=" << int(sent - started) << " resyncs=" << resyncs
+                  << " since_input_ms=" << (inputDone ? int(f.captured - inputDone) : -1) << '\n';
         if (name == "done" || name == "fail" || name == "answer") running = false;
     }
     model.clear();

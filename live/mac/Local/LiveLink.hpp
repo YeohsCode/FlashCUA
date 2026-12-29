@@ -35,7 +35,7 @@ struct LiveLink {
     std::atomic<uint64_t> epoch{0};
     bool closed = false, running = false;
     string request, pending, feedback;
-    uint32_t issued = 0, acknowledged = 0;
+    uint32_t issued = 0, acknowledged = 0, lastInput = 0;
     double inputDone = 0, started = 0;
     int resyncs = 0;
     explicit LiveLink(Link *l, Inference &m) : link(l), model(m) {}
@@ -66,6 +66,7 @@ struct LiveLink {
             request = pending = text;
             started = nowMs();
             inputDone = 0;
+            lastInput = 0;
             feedback.clear();
         }
         running = true;
@@ -82,10 +83,13 @@ struct LiveLink {
         if (auto p = get("ping")) log("{\"pong\":" + std::to_string(json_object_get_double(p)) +
                                      ",\"at\":" + std::to_string(nowMs()) + "}");
         if (get("did") && get("done") && json_object_get_int64(get("did")) == issued) {
-            inputDone = json_object_get_double(get("done"));
+            const auto completed = json_object_get_double(get("done"));
+            // A wait has a receipt too. The user interface did not receive
+            // an input in that case, so keep the previous input's time.
+            if (issued == lastInput) inputDone = completed;
             if (acknowledged != issued) {
                 acknowledged = issued;
-                std::cerr << "client_ack=" << issued << " elapsed_ms=" << int(inputDone - started) << '\n';
+                std::cerr << "client_ack=" << issued << " elapsed_ms=" << int(completed - started) << '\n';
             }
         }
         if (auto e = get("error")) feedback = json_object_get_string(e);
