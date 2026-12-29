@@ -16,5 +16,35 @@ cp .build/release/Live "$app/Contents/MacOS/Live"
 plutil -lint "$app/Contents/Info.plist"
 codesign --force --sign "${identity:--}" "$app"
 codesign --verify --strict "$app"
-rm -rf Live.app
+if [[ -e Live.app || -L Live.app ]]; then
+    # A rebuild with '-' has a different designated requirement if any
+    # signed bytes change. Preserve the copy that already has TCC access.
+    [[ -d Live.app && ! -L Live.app ]] || { echo 'Unexpected Live.app path' >&2; exit 1; }
+    codesign --verify --strict Live.app
+    requirement() {
+        codesign -d -r- "$1" 2>&1 | sed -nE 's/^(# )?designated => (.+)$/\2/p'
+    }
+    current="$(requirement Live.app)"
+    candidate="$(requirement "$app")"
+    if [[ -z "$current" || -z "$candidate" ]] ||
+       ! codesign --verify --strict -R="$current" "$app" ||
+       ! codesign --verify --strict -R="$candidate" Live.app; then
+        echo 'Signing identity changed. Kept the existing Live.app and its permissions.' >&2
+        echo 'Update the inference service separately or use the same signing identity.' >&2
+        exit 1
+    fi
+    if [[ "$current" == cdhash* ]]; then
+        echo 'The same ad hoc build is already installed. Kept Live.app.'
+        exit 0
+    fi
+    backup="$(mktemp -d .previous.XXXXXXXX)"
+    mv Live.app "$backup/Live.app"
+    if ! mv "$app" Live.app; then
+        mv "$backup/Live.app" Live.app
+        rmdir "$backup"
+        exit 1
+    fi
+    rm -rf "$backup"
+    exit 0
+fi
 mv "$app" Live.app

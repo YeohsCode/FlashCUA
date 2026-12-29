@@ -39,20 +39,36 @@ prefill or token-by-token typing. Qwen4 uses pixels, while the older Qwen
 vision fallback uses normalized coordinates. Record the exact weights
 with each result. Performance applies only to that configuration.
 
+## Preserve the client's privacy permissions
+
+Keep the signed `live/mac/Live.app` in place. For model, prompt or server
+changes, build only LiveMetal. An ad hoc signature identifies a particular
+build by its code hash. Rebuilding with the same app name and identifier
+does not preserve that hash. On this fork the packaging step checks both
+designated requirements before replacing any installed copy. If they
+conflict it exits with an error and leaves the existing app untouched.
+Use one explicit `LIVE_SIGN_IDENTITY` (the certificate fingerprint) across
+future client builds when available. Migrating from ad hoc to a certificate
+is a separate change which can require a new privacy grant.
+
 ## Build and start
 
 Use the repository root for the following commands. The local build
 uses the installed Homebrew headers and libraries for llama.cpp, libmtmd,
 FFmpeg and json-c. The checked build used llama.cpp b1b770d90 and FFmpeg 8.0.1.
 
+Build the client once on a fresh checkout.
+
 ```console
 cargo build --release --locked --manifest-path live/net/Cargo.toml --target-dir live/net/target
 swift build --package-path live/mac -c release
-mkdir -p live/mac/Live.app/Contents/MacOS
-cp live/mac/Info.plist live/mac/Live.app/Contents/
-cp live/mac/.build/release/Live live/mac/Live.app/Contents/MacOS/Live
-codesign --force --sign - live/mac/Live.app
+bash live/mac/bundle.sh
 codesign --verify --strict live/mac/Live.app
+```
+
+For subsequent service changes, stop LiveMetal and build just the endpoint.
+
+```console
 clang++ -std=c++20 -mmacosx-version-min=15.2 -O3 -Wall -Wextra -isystem /opt/homebrew/include live/mac/Local/main.cpp live/mac/Local/LiveLink.cpp live/net/target/release/liblivenet.a -L/opt/homebrew/lib -Wl,-rpath,/opt/homebrew/lib -lmtmd -lllama -lggml -lavcodec -lavutil -lswscale -ljson-c -lz -framework Security -framework CoreFoundation -framework SystemConfiguration -o live/mac/.build/LiveMetal
 ```
 
