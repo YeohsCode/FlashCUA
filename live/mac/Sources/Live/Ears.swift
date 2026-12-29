@@ -12,13 +12,20 @@ final class Ears {
     var onPcm: ((Data, Double) -> Void)?
     nonisolated(unsafe) static var failNext = Int(num("micfails", 0))     // for a test
     private let q = DispatchQueue(label: "ears", qos: .userInteractive)
-    private var feed: AsyncStream<AnalyzerInput>.Continuation?, analyzer: SpeechAnalyzer?, format: AVAudioFormat?, conv: AVAudioConverter?
+    private var format: AVAudioFormat?, conv: AVAudioConverter?
+    #if compiler(>=6.2)
+    private var feed: AsyncStream<AnalyzerInput>.Continuation?, analyzer: SpeechAnalyzer?
+    static let supportsLocal = true
+    #else
+    static let supportsLocal = false
+    #endif
     private var floor = -60.0, talking = false, loud = 0, lastSound = 0.0, heard = 0.0, t0 = 0.0          // times in ms: of the clock, `heard` of audio
     private var finals: [(String, Double, Double)] = [], early_: [(String, Double, Double)] = [], cut = 0.0   // pieces of text with their audio times; what starts before `cut` was handed out
     private var covered = 0.0, pushed = -1.0, pushedAt = 0.0, textAt = 0.0                                    // audio time the text reaches; the sound the silence was pushed for, and when
 
     func start(file: URL? = nil) async throws {
         if !local { format = AVAudioFormat(commonFormat: .pcmFormatInt16, sampleRate: 16000, channels: 1, interleaved: true); try listen(file); return }
+        #if compiler(>=6.2)
         guard let loc = await SpeechTranscriber.supportedLocale(equivalentTo: Locale(identifier: "en_US")) else { throw NSError(domain: "no speech recognition for English here", code: 1) }
         let t = SpeechTranscriber(locale: loc, transcriptionOptions: [], reportingOptions: [.volatileResults, .fastResults], attributeOptions: [.audioTimeRange])
         if let r = try await AssetInventory.assetInstallationRequest(supporting: [t]) { print("installing the system's speech model"); try await r.downloadAndInstall() }
@@ -27,6 +34,9 @@ final class Ears {
         let (s, c) = AsyncStream<AnalyzerInput>.makeStream(); feed = c; try await a.start(inputSequence: s)
         Task.detached(priority: .high) { do { for try await r in t.results { let e = CMTimeGetSeconds(r.range.end) * 1e3, fin = r.isFinal, now = Clock.ms(), s0 = CMTimeGetSeconds(r.range.start) * 1e3; var w: [(String, Double, Double)] = []; for u in r.text.runs { let g = u.audioTimeRange; w.append((String(r.text.characters[u.range]), g.map { CMTimeGetSeconds($0.start) * 1e3 } ?? (w.last?.2 ?? s0), g.map { CMTimeGetSeconds($0.end) * 1e3 } ?? (w.last?.2 ?? s0))) }; self.q.async { self.text(w, fin, e, now) } } } catch { print("recognizer: \(error)") } }
         try listen(file)
+        #else
+        throw NSError(domain: "On-device voice requires macOS 26", code: 1)
+        #endif
     }
     /// The default microphone, directly. (AVAudioEngine ties it to the current sound output in one device: with a broken or virtual output it does not start, after 10 s.)
     private func listen(_ file: URL?) throws {
@@ -54,7 +64,13 @@ final class Ears {
     private var device = AudioDeviceID(0), proc: AudioDeviceIOProcID?, watching = false
     var onDevice: (() -> Void)?                               // the user has chosen another microphone
     /// The microphone is let go (its light goes out); `start` begins afresh.
-    func stop() { if let p = proc { AudioDeviceStop(device, p); AudioDeviceDestroyIOProcID(device, p); proc = nil }; feed?.finish(); feed = nil; q.async { self.conv = nil; self.talking = false; self.loud = 0; self.dead = 0; self.heardAny = false } }
+    func stop() {
+        if let p = proc { AudioDeviceStop(device, p); AudioDeviceDestroyIOProcID(device, p); proc = nil }
+        #if compiler(>=6.2)
+        feed?.finish(); feed = nil
+        #endif
+        q.async { self.conv = nil; self.talking = false; self.loud = 0; self.dead = 0; self.heardAny = false }
+    }
 
     private func play(_ u: URL) {
         Thread.detachNewThread { Thread.current.qualityOfService = .userInteractive; guard let f = try? AVAudioFile(forReading: u) else { print("cannot read \(u.path)"); return }
@@ -69,7 +85,9 @@ final class Ears {
         let o = AVAudioPCMBuffer(pcmFormat: f, frameCapacity: AVAudioFrameCount(Double(b.frameLength) * f.sampleRate / b.format.sampleRate) + 32)!; var given = false
         conv?.convert(to: o, error: nil) { _, s in if given { s.pointee = .noDataNow; return nil }; given = true; s.pointee = .haveData; return b }
         if !local { if o.frameLength > 0, let p = o.int16ChannelData?[0] { onPcm?(Data(bytes: p, count: Int(o.frameLength) * 2), now) }; return }
+        #if compiler(>=6.2)
         if o.frameLength > 0 { feed?.yield(AnalyzerInput(buffer: o)); heard += Double(o.frameLength) / f.sampleRate * 1e3; onSound?(o, now) }
+        #endif
         // loudness against the room's own noise
         guard let p = b.floatChannelData?[0] else { return }; var e = 0.0; for i in 0..<Int(b.frameLength) { e += Double(p[i] * p[i]) }; let db = 10 * log10(e / Double(max(1, b.frameLength)) + 1e-10)
         floor = db < floor ? db * 0.3 + floor * 0.7 : min(floor + 0.02, -30); let is_ = db > max(floor + 12, -52); loud = is_ ? loud + 1 : 0
@@ -80,7 +98,9 @@ final class Ears {
     }
     private func push(_ ms: Double) {
         guard let f = format, let o = AVAudioPCMBuffer(pcmFormat: f, frameCapacity: AVAudioFrameCount(f.sampleRate * ms / 1e3)) else { return }; o.frameLength = o.frameCapacity
+        #if compiler(>=6.2)
         let l = UnsafeMutableAudioBufferListPointer(o.mutableAudioBufferList); for b in l { memset(b.mData, 0, Int(b.mDataByteSize)) }; feed?.yield(AnalyzerInput(buffer: o)); heard += ms
+        #endif
     }
     private var soundAt = 0.0                                  // audio time of the last sound
     private func text(_ w: [(String, Double, Double)], _ fin: Bool, _ end: Double, _ now: Double) {

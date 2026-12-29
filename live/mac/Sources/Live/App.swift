@@ -44,12 +44,17 @@ import SwiftUI
         if hands.keepPointer { let h = hands!; Eyes.agent = { h.pointer } }
         if d.object(forKey: "overlay") as? Bool ?? true { hands.show = { n, p, t in MainActor.assumeIsolated { Overlay.shared.act(n, p, t) } } }
         ears.limit = UserDefaults.standard.object(forKey: "silence") as? Double ?? 200
-        if !CGPreflightScreenCaptureAccess() { CGRequestScreenCaptureAccess() }
-        if !AXIsProcessTrustedWithOptions(["AXTrustedCheckOptionPrompt": true] as CFDictionary) { problem = "Allow Live under Privacy & Security: Accessibility, then start it again" }
+        // Merely showing the paused panel must not open a system dialog.
+        if !CGPreflightScreenCaptureAccess() || !AXIsProcessTrusted() {
+            problem = "FlashCUA · Paused · Needs " + [
+                CGPreflightScreenCaptureAccess() ? nil : "Screen Recording",
+                AXIsProcessTrusted() ? nil : "Accessibility"
+            ].compactMap { $0 }.joined(separator: " and ")
+        }
         ears.onWords = { w in Task { @MainActor in if self.listening { self.words = w } } }
         ears.onSentence = { t, last, end in Task { @MainActor in if self.listening { self.say(t, at: end) } } }
         ears.local = UserDefaults.standard.string(forKey: "voice") == "mac"; ears.onPcm = { d, t in Task { @MainActor in guard self.listening else { return }; self.level = min(1, Model.loudness(d) / 5000); if let s = self.session { for (d, t) in self.early { s.audio(d, t) }; self.early = []; s.audio(d, t) } else { self.early.append((d, t)); if self.early.count > 500 { self.early.removeFirst() } } } }
-        key = StopKey { [weak self] in self?.stop() }
+        if AXIsProcessTrusted() { key = StopKey { [weak self] in self?.stop() } }
         eyes.onBlind = { [weak self] in Task { @MainActor in self?.seeAgain() } }
         NotificationCenter.default.addObserver(forName: NSApplication.didChangeScreenParametersNotification, object: nil, queue: .main) { [weak self] _ in MainActor.assumeIsolated { self?.seeAgain(); if opt("shots") == nil, let p = LiveApp.panel, !NSScreen.screens.contains(where: { $0.visibleFrame.intersects(p.frame) }) { LiveApp.home() } } }
         ears.onDead = { [weak self] d in Task { @MainActor in guard let self, self.running, self.listening else { return }; self.micSays(d ? (Model.lidClosed ? "The microphone is off: the Mac's lid is closed. Open it, or choose another microphone. Typing works." : "The microphone gives no sound at all. Typing works.") : nil) } }
@@ -60,6 +65,17 @@ import SwiftUI
     /// A typed request can start screen capture while the microphone stays off.
     private func open() async {
         guard !running, state != .off else { return }
+        guard CGPreflightScreenCaptureAccess(), AXIsProcessTrusted() else {
+            if !CGPreflightScreenCaptureAccess() { CGRequestScreenCaptureAccess() }
+            else { _ = AXIsProcessTrustedWithOptions(["AXTrustedCheckOptionPrompt": true] as CFDictionary) }
+            state = .off
+            typed = pending ?? typed
+            pending = nil
+            problem = "Allow Live in Screen Recording and Accessibility, then reopen Live"
+            return
+        }
+        if key == nil { key = StopKey { [weak self] in self?.stop() } }
+        if problem.hasPrefix("FlashCUA · Paused") || problem.hasPrefix("Allow Live") { problem = "" }
         let epoch = connectionEpoch
         running = true
         do { try await eyes.start(window: testWindow) }
@@ -81,7 +97,7 @@ import SwiftUI
     private static var lidClosed: Bool { let s = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("IOPMrootDomain")); defer { IOObjectRelease(s) }; return IORegistryEntryCreateCFProperty(s, "AppleClamshellState" as CFString, kCFAllocatorDefault, 0)?.takeRetainedValue() as? Bool ?? false }
     /// The microphone starts, and stops, on its own: a device that does not answer (seen: 10 s, then an error) holds up nothing else. Tried again until it works or the user pauses.
     static func allowsVoice(local: Bool, endpoint: [String: String]) -> Bool {
-        local || endpoint["asr"] != "0"
+        local ? Ears.supportsLocal : endpoint["asr"] != "0"
     }
     private func hear() {
         guard running, screenReady, listening else { return }
