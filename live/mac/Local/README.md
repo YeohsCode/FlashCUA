@@ -32,7 +32,8 @@ event through llama.cpp and the matching multimodal projector. It sends
 the model's response back to the client over the Live wire protocol.
 
 Differences from the published GPU setup include quantized GGUF weights,
-Metal, a 32,768-token context, text history after the context fills, disabled
+Metal, a minimum of 1,024 visual tokens as recommended by libmtmd, a
+32,768-token context, text history after the context fills, disabled
 reasoning, full-event delivery and a repeat limit. There is no speculative
 prefill or token-by-token typing. Qwen4 uses pixels, while the older Qwen
 vision fallback uses normalized coordinates. Record the exact weights

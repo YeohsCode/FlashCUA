@@ -53,6 +53,9 @@ public:
         auto v = mtmd_context_params_default();
         v.use_gpu = true;
         v.n_threads = 6;
+        // libmtmd recommends at least 1,024 vision tokens for Qwen-VL
+        // grounding. This leaves the client's frame and input units alone.
+        v.image_min_tokens = 1024;
         v.print_timings = false;
         vision.reset(mtmd_init_from_file(projector, model.get(), v));
         if (!vision || !mtmd_support_vision(vision.get())) throw runtime_error("A compatible vision projector is required");
