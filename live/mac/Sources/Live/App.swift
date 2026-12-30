@@ -55,7 +55,9 @@ import SwiftUI
         fading = w; DispatchQueue.main.asyncAfter(deadline: .now() + 8, execute: w)
     }
     private var fresh = true, early: [(Data, Double)] = []     // sound from before the connection is up
-    func boundPreview() -> CGImage? { testWindow == nil ? nil : eyes.windowPreview() }
+    var desktop: Bool { local != nil && testWindow == nil }
+    var hasPreview: Bool { desktop || testWindow != nil }
+    func boundPreview() -> CGImage? { hasPreview && state != .off ? eyes.windowPreview() : nil }
     private let eyes = Eyes(), ears = Ears(); private var hands: Hands!, session: Session?, key: StopKey?
     private var endpoint: [String: String] {
         if let local { return ["relay": local.relay, "key": local.key, "asr": local.asr] }
@@ -63,7 +65,14 @@ import SwiftUI
     }
 
     func start() {
-        hands = Hands(area: { [eyes] in eyes.area }, pid: testWindow, pointerOnly: local != nil || testWindow != nil)
+        if local?.omni == true, local?.voice == true {
+            let audio = DuplexAudio()
+            audio.onFailure = { [weak self] in Task { @MainActor in
+                self?.problem = "Audio output interrupted. Text remains available."
+            } }
+            ears.duplex = audio
+        }
+        hands = Hands(area: { [eyes] in eyes.area }, pid: testWindow, dry: local?.execute == false, pointerOnly: local != nil || testWindow != nil)
         let d = UserDefaults.standard
         if let boundApp {
             hands.window = { [eyes] in eyes.window }
@@ -116,11 +125,23 @@ import SwiftUI
             self.level = min(1, Model.loudness(d) / 5000)
         } }
         if AXIsProcessTrusted(), testWindow == nil || CGPreflightListenEventAccess() { key = StopKey { [weak self] in self?.stop() } }
+        if local != nil && testWindow == nil {
+            // Events from the panel itself are local to this app. Do not block corrections.
+            takeOver = NSEvent.addGlobalMonitorForEvents(matching: [.keyDown, .leftMouseDown, .rightMouseDown, .otherMouseDown, .scrollWheel]) { [weak self] event in
+                guard event.cgEvent?.getIntegerValueField(.eventSourceUserData) != Hands.mark else { return }
+                MainActor.assumeIsolated {
+                    guard let self, self.state == .working else { return }
+                    self.stop()
+                    self.problem = "Stopped for your input"
+                }
+            }
+        }
         eyes.onBlind = { [weak self] in Task { @MainActor in self?.seeAgain() } }
         NotificationCenter.default.addObserver(forName: NSApplication.didChangeScreenParametersNotification, object: nil, queue: .main) { [weak self] _ in MainActor.assumeIsolated { self?.seeAgain(); if opt("shots") == nil, let p = LiveApp.panel, !NSScreen.screens.contains(where: { $0.visibleFrame.intersects(p.frame) }) { LiveApp.home() } } }
         ears.onDead = { [weak self] d in Task { @MainActor in guard let self, self.running, self.listening else { return }; self.micSays(d ? (Model.lidClosed ? "The microphone is off: the Mac's lid is closed. Open it, or choose another microphone. Typing works." : "The microphone gives no sound at all. Typing works.") : nil) } }
         ears.onDevice = { [weak self] in Task { @MainActor in guard let self, self.running, self.listening, self.testSound == nil else { return }; self.deaf(); self.hear() } }
     }
+    private var takeOver: Any?
     private var running = false, screenReady = false
     private var connectionEpoch = 0
     /// A typed request can start screen capture while the microphone stays off.
@@ -183,7 +204,7 @@ import SwiftUI
         }
     }
     private func deaf() {
-        if local?.asr == "1" { session?.microphone(false) }
+        if local?.hasMicrophone == true { session?.microphone(false) }
         micTurn += 1; let before = micTask, e = ears
         micTask = Task.detached { await before?.value; e.stop() }
     }
@@ -250,6 +271,35 @@ import SwiftUI
         }
         guard let s = connection else { state = .lost; retry(); return }
         session = s
+        if let local, local.omni {
+            s.omni = local
+            s.speaker = ears.duplex
+            s.onSpeechStart = { [weak s] in Task { @MainActor in
+                guard let s, self.session === s, self.listening else { return }
+                self.beginRequest()
+                self.result = ""
+                self.words = "Listening…"
+                self.fresh = true
+                self.state = .working
+            } }
+            s.onOmni = { [weak s] stamp, event in Task { @MainActor in
+                guard let s, self.session === s, s.acceptsIntent(stamp) else { return }
+                if let summary = event["summary"] as? String, let outcome = event["outcome"] as? String {
+                    self.failed = outcome == "blocked"
+                    self.stopped = outcome == "stopped"
+                    self.result = summary
+                    self.state = .ready
+                } else if event["halted"] as? Bool == true {
+                    self.state = .ready
+                } else if let p = event["proposal"] as? String {
+                    self.action = "Proposed " + p
+                } else if let spoken = event["spoken"] as? String {
+                    if self.fresh { self.words = ""; self.fresh = false }
+                    self.words = String((self.words + spoken).suffix(350))
+                    if local.execute != true { self.state = .ready }
+                }
+            } }
+        }
         state = .ready
         ms = String(format: "%.0f ms away", s.rtt)
         // An event queued on the old connection must not change a paused or
@@ -308,7 +358,7 @@ import SwiftUI
         }
         s.start()
         s.ctrl(["after_action": true])
-        if local?.asr == "1" {
+        if local?.hasMicrophone == true {
             if listening { hear() } else { s.microphone(false) }
         }
         if let t = pending { pending = nil; say(t) }
@@ -319,7 +369,7 @@ import SwiftUI
             if self.session == nil, self.state == .lost, self.connectionEpoch == epoch { self.connect() }
         }
     }
-    func say(_ t: String, at: Double = Clock.ms()) { guard !t.isEmpty else { return }; result = ""; words = t; session?.say(t, at: at); if session != nil { state = .working } }
+    func say(_ t: String, at: Double = Clock.ms()) { guard !t.isEmpty else { return }; fresh = true; result = ""; words = t; session?.say(t, at: at); if session != nil { state = .working } }
     /// Typed: said at once, or as soon as it is connected (started, without the microphone, if it was paused).
     func send() {
         if let boundApp {
@@ -334,7 +384,7 @@ import SwiftUI
         if session != nil { say(t) } else { pending = pending.map { $0 + "\n" + t } ?? t; result = ""; words = t; if state == .off { mic = false; toggle() } }
     }
     private func beginRequest() {
-        if problem.hasPrefix("Stopped at the ") { problem = "" }
+        if problem.hasPrefix("Stopped at the ") || problem == "Stopped for your input" { problem = "" }
         if !mic { micSays(nil) }
         if state != .working && pending == nil {
             startedAt = Clock.ms()
@@ -400,7 +450,7 @@ import SwiftUI
             }
         } else {
             let s = session
-            if local?.asr == "1" { s?.microphone(false) }
+            if local?.hasMicrophone == true { s?.microphone(false) }
             session = nil
             state = .off
             pending = nil
@@ -443,7 +493,7 @@ struct Pill: View {
         GlassEffectContainer(spacing: 10) {
             VStack(spacing: 8) {
                 HStack(alignment: m.typed.count > 44 ? .bottom : .center, spacing: 10) {
-                    TextField("", text: $m.typed, prompt: Text("Control computer").foregroundStyle(.white.opacity(0.55)), axis: .vertical).textFieldStyle(.plain).font(.system(size: 14)).foregroundStyle(.white.opacity(0.92))
+                    TextField("", text: $m.typed, prompt: Text(m.local?.execute == false ? "Ask about the screen" : "Control computer").foregroundStyle(.white.opacity(0.55)), axis: .vertical).textFieldStyle(.plain).font(.system(size: 14)).foregroundStyle(.white.opacity(0.92))
                         .lineLimit(1...8).focused($focused).focusEffectDisabled().onSubmit { focused = false; m.send() }
                     if !m.typed.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                         Button { focused = false; m.send() } label: {
@@ -461,7 +511,7 @@ struct Pill: View {
                                 if m.listening { Circle().fill(.white.opacity(0.16)).frame(width: 26, height: 26).scaleEffect(0.75 + m.level * 0.6) }
                                 Image(systemName: m.listening ? "mic.fill" : "mic").font(.system(size: 15, weight: .regular)).foregroundStyle(m.listening ? Color.white : Color.white.opacity(0.6))
                             }.frame(width: 26, height: 26).contentShape(Circle())
-                        }.buttonStyle(.plain).disabled(m.requestingMic).help(m.listening ? "Stop listening" : "Talk")
+                        }.buttonStyle(.plain).disabled(m.requestingMic).accessibilityLabel(m.listening ? "Mute" : "Talk").help(m.listening ? "Stop listening" : "Talk")
                     }
                     if working || (m.typedOnly && m.state == .connecting) {
                         Button { m.stop() } label: { RoundedRectangle(cornerRadius: 2.5, style: .continuous).fill(.black).frame(width: 9, height: 9).frame(width: 26, height: 26).background(Circle().fill(.white)) }
@@ -486,26 +536,42 @@ struct Pill: View {
                             Circle().fill(working ? Color.green : (m.stopped || m.failed) ? Color.orange : Color.gray)
                                 .frame(width: 6, height: 6)
                             Text(engine).fontWeight(.semibold)
+                            if m.desktop {
+                                Image(systemName: m.state == .off ? "display" : "rectangle.dashed.badge.record")
+                                    .accessibilityLabel(m.state == .off ? "Paused" : "Screen sharing")
+                                Image(systemName: m.listening ? "mic.fill" : "mic.slash")
+                                    .accessibilityLabel(m.listening ? "Microphone on" : "Microphone off")
+                                if m.state != .off {
+                                    Button { m.toggle() } label: {
+                                        Image(systemName: "pause.fill").frame(width: 20, height: 18)
+                                    }.buttonStyle(.plain).accessibilityLabel("Pause")
+                                }
+                            }
                             Text(m.timeLabel).monospacedDigit().foregroundStyle(.white.opacity(0.8))
-                            if m.testWindow != nil {
+                            if m.desktop && m.state != .off {
+                                // An indicator for the human operator. Never sent as model context.
+                                Text(NSWorkspace.shared.frontmostApplication?.localizedName ?? "Desktop")
+                                    .lineLimit(1).frame(maxWidth: 115)
+                            }
+                            if m.hasPreview {
                                 Button { showingWindow.toggle() } label: {
                                     Image(systemName: showingWindow ? "eye.slash" : "eye")
                                         .frame(width: 24, height: 16).contentShape(Rectangle())
-                                }.buttonStyle(.plain).accessibilityLabel(showingWindow ? "Hide window" : "Show window")
-                                    .help(showingWindow ? "Hide preview" : "Preview the bound window")
+                                }.buttonStyle(.plain).accessibilityLabel(showingWindow ? "Hide video" : "Show video")
+                                    .help(showingWindow ? "Hide preview" : "Preview the captured video")
                             }
                         }.font(.system(size: 12)).foregroundStyle(.white)
                             .padding(.horizontal, 13).padding(.vertical, 6)
                             .background(Capsule().fill(.black.opacity(0.8)))
                     }
                 }
-                if showingWindow && m.testWindow != nil && m.engine != nil {
+                if showingWindow && m.hasPreview && m.engine != nil && m.state != .off {
                     TimelineView(.periodic(from: .now, by: 0.5)) { _ in
                         Group {
                             if let image = m.boundPreview() {
                                 Image(decorative: image, scale: 1).resizable().interpolation(.high)
                             } else {
-                                Text("Waiting for window video").font(.system(size: 13)).foregroundStyle(.white)
+                                Text("Waiting for video").font(.system(size: 13)).foregroundStyle(.white)
                             }
                         }
                         .frame(width: 544, height: 313).background(Color.black.opacity(0.86))
@@ -580,6 +646,9 @@ final class KeyPanel: NSPanel { override var canBecomeKey: Bool { true } }
         let app = NSApplication.shared; app.setActivationPolicy(.accessory); model.testSound = opt("hear")
         if let path = opt("endpoint") {
             guard let endpoint = LocalEndpoint.read(path) else { fail("Invalid or insecure local endpoint") }
+            if endpoint.omni && (!args.contains("--desktop") || (args.contains("--typed-only") && endpoint.voice == true)) {
+                fail("Use --desktop for O5. Configure audio at the local server.")
+            }
             model.local = endpoint
             guard setenv("LIVE_LOOPBACK", "1", 1) == 0, ln_loopback() == 1 else {
                 fail("Local transport is unavailable")
@@ -601,8 +670,10 @@ final class KeyPanel: NSPanel { override var canBecomeKey: Bool { true } }
         app.run()
     }
     private static func showPanel() {
-        model.typedOnly = model.boundApp != nil || args.contains("--typed-only")
-        model.engine = opt("engine") ?? (model.local == nil ? nil : "MLX")
+        model.typedOnly = model.boundApp != nil || args.contains("--typed-only") || model.local?.hasMicrophone == false
+        if let endpoint = model.local, endpoint.omni {
+            model.engine = "MiniCPM-o 5.5 · " + (endpoint.execute == true ? "Control" : "Observe")
+        } else { model.engine = opt("engine") ?? (model.local == nil ? nil : "MLX") }
         if model.typedOnly || model.local != nil { model.mic = false }
         let p = makePanel(); let v = p.contentView!
         if opt("shots") == nil && !args.contains("--fuzz") { p.orderFrontRegardless() }; panel = p; model.start()

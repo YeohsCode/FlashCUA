@@ -120,3 +120,27 @@ extension WindowBinding {
         }
     }
 }
+
+
+/// Compare desktop scope at capture and delivery. This is a focus veto only,
+/// never a source of coordinates or a selector for the model.
+struct DesktopStamp: Equatable {
+    let pid: pid_t
+    let surface: WindowBinding?
+    let permitsText: Bool
+
+    static func current() -> DesktopStamp? {
+        guard let app = NSWorkspace.shared.frontmostApplication, !app.isTerminated else { return nil }
+        let pid = app.processIdentifier
+        let consoles = ["com.apple.Terminal", "com.googlecode.iterm2", "com.apple.ScriptEditor2",
+                        "com.mitchellh.ghostty", "dev.warp.Warp-Stable"]
+        return DesktopStamp(pid: pid, surface: WindowBinding.visible(pid).first,
+                            permitsText: !consoles.contains(app.bundleIdentifier ?? "") && pid != getpid())
+    }
+
+    func permits(_ step: Step, current: DesktopStamp?) -> Bool {
+        guard current == self else { return false }
+        if case .text = step { return permitsText }
+        return true
+    }
+}

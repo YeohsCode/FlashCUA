@@ -216,10 +216,15 @@ final class Eyes: NSObject, SCStreamOutput, SCStreamDelegate {
     // separate display capture or keeps frames on disk.
     private lazy var previewContext = CIContext(options: [.cacheIntermediates: false])
     @MainActor func windowPreview() -> CGImage? {
-        let (raw, crop, id, usable) = lock.withLock { (newest, projection, captureID, open && bound != nil) }
-        guard usable, let raw, let crop,
-              let projected = WindowProjection.project(raw, crop: crop) else { return nil }
-        let image = CIImage(cvPixelBuffer: projected)
+        let (raw, crop, id, usable, single) = lock.withLock { (newest, projection, captureID, open, bound != nil) }
+        guard usable, let raw else { return nil }
+        let image: CIImage
+        if single {
+            guard let crop, let projected = WindowProjection.project(raw, crop: crop) else { return nil }
+            image = CIImage(cvPixelBuffer: projected)
+        } else {
+            image = CIImage(cvPixelBuffer: raw)
+        }
         let pixels = previewContext.createCGImage(image, from: image.extent)
         return valid(id, checkWindow: false) ? pixels : nil
     }

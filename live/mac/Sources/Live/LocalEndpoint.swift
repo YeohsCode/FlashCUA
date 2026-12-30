@@ -6,6 +6,14 @@ struct LocalEndpoint: Decodable {
     let relay: String
     let key: String
     let asr: String
+    var voice: Bool? = nil
+    var execute: Bool? = nil
+    var omni: Bool { asr == "omni-v1" }
+    var hasMicrophone: Bool { asr == "1" || (omni && voice == true) }
+    private var compatible: Bool {
+        if omni { return voice != nil && execute != nil }
+        return ["0", "1"].contains(asr) && voice == nil && execute == nil
+    }
 
     /// A missing or mistyped --window must never silently enable the desktop.
     /// Only the interactive panel is available through a local endpoint.
@@ -35,7 +43,7 @@ struct LocalEndpoint: Decodable {
               (info.st_mode & S_IFMT) == S_IFREG, info.st_mode & 0o077 == 0,
               let data = try? handle.read(upToCount: 4097), data.count <= 4096,
               let endpoint = try? JSONDecoder().decode(Self.self, from: data),
-              ["0", "1"].contains(endpoint.asr), !endpoint.key.isEmpty, !endpoint.key.utf8.contains(0),
+              endpoint.compatible, !endpoint.key.isEmpty, !endpoint.key.utf8.contains(0),
               endpoint.relay.hasPrefix("127.0.0.1:"),
               let port = UInt16(endpoint.relay.dropFirst("127.0.0.1:".count)),
               port > 0, endpoint.relay == "127.0.0.1:\(port)" else { return nil }

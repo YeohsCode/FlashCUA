@@ -140,6 +140,13 @@ func checkLocalEndpoint() throws {
     }
     try write(key: "")
     precondition(LocalEndpoint.read(path.path) == nil)
+    try write(asr: "omni-v1")
+    precondition(LocalEndpoint.read(path.path) == nil)
+    let caps: [String: Any] = ["relay": "127.0.0.1:4567", "key": "test", "asr": "omni-v1",
+                               "voice": true, "execute": false]
+    try JSONSerialization.data(withJSONObject: caps).write(to: path)
+    let endpoint = LocalEndpoint.read(path.path)
+    precondition(endpoint?.omni == true && endpoint?.hasMicrophone == true && endpoint?.execute == false)
     try write(asr: "1")
     precondition(LocalEndpoint.read(path.path)?.asr == "1")
     try write(asr: "yes")
@@ -234,3 +241,40 @@ MainActor.assumeIsolated {
     precondition(panel.pending == nil && panel.state == .off && !panel.listening)
 }
 print("Passed panel submit, correction, stop, re-submit and pause checks")
+
+
+func checkOmniCommand(_ program: String) -> Bool {
+    var reader = RilReader()
+    let steps = reader.feed(Substring(program))
+    return DuplexCommand.valid(program, steps: steps) &&
+        steps.allSatisfy { WindowInput.problem($0, units: (999, 999)) == nil }
+}
+for text in ["«click!1,999»", "«type!\"两行\\n正文\"»", "«drag!0,1,2,3»", "«scroll!-2,0,1»"] {
+    precondition(checkOmniCommand(text))
+}
+for text in ["«click!0,1>double!1,2»", "«click!0,1000»", "«click!1,2(cmd)»", "«key!n»",
+             "«type!\"\\n\"»", "«scroll!0,1,2»", "«move!4.5,3»", "«type!\"incomplete"] {
+    precondition(!checkOmniCommand(text))
+}
+var speech = SpeechSequence()
+speech.reset(15)
+precondition(speech.accept(15, 0, samples: 480))
+precondition(!speech.accept(15, 0, samples: 480))
+precondition(!speech.accept(15, 2, samples: 480))
+precondition(speech.failed)
+speech.reset(25)
+precondition(!speech.accept(15, 1, samples: 480))
+precondition(speech.accept(25, 0, samples: 480))
+speech.played(15, 480)
+precondition(speech.pending == 480)
+speech.played(25, 480)
+precondition(speech.pending == 0)
+var vad = SpeechOnset()
+let noise = Data(repeating: 0, count: 20_000)
+let voice = Data(repeating: 8, count: 1600)
+precondition(!vad.push(noise))
+precondition(vad.push(voice))
+precondition(!vad.push(voice))
+precondition(!vad.push(noise))
+precondition(vad.push(voice))
+print("Passed O5 single actions, ordered playback, stale audio and speech onset checks")

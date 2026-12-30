@@ -20,7 +20,7 @@ struct MicrophoneGate {
 
 /// The connection to the server: a frame every 100 ms up, actions down and into the hands.
 final class Session {
-    enum Kind { static let frame: UInt32 = 1, audio: UInt32 = 130, say: UInt32 = 131, ctrl: UInt32 = 132, log: UInt32 = 133, tokens: UInt32 = 193 }
+    enum Kind { static let frame: UInt32 = 1, audio: UInt32 = 130, say: UInt32 = 131, ctrl: UInt32 = 132, log: UInt32 = 133, speech: UInt32 = 134, command: UInt32 = 135, tokens: UInt32 = 193 }
     private let link: OpaquePointer, eyes: Eyes, hands: Hands
     /// Every use of the connection goes through here: closing waits until nobody uses it, and afterwards nobody can.
     private final class Gate { private let l = UnsafeMutablePointer<pthread_rwlock_t>.allocate(capacity: 1); private var gone = false; init() { pthread_rwlock_init(l, nil) }; deinit { pthread_rwlock_destroy(l); l.deallocate() }
@@ -46,8 +46,18 @@ final class Session {
     private func send(_ k: UInt32, _ d: Data) { gate.use(()) { _ = d.withUnsafeBytes { ln_send(link, k, $0.bindMemory(to: UInt8.self).baseAddress ?? UnsafePointer(bitPattern: 1)!, UInt64(d.count)) } } }
     func ctrl(_ o: [String: Any]) { if let d = try? JSONSerialization.data(withJSONObject: o) { send(Kind.ctrl, d) } }
     private var mic = MicrophoneGate()
+    private var onset = SpeechOnset()
+    private var intent = 0.0
+    var omni: LocalEndpoint?
+    var speaker: DuplexAudio?
+    var onOmni: ((Double, [String: Any]) -> Void)?
+    var onSpeechStart: (() -> Void)?
+    func acceptsIntent(_ stamp: Double) -> Bool {
+        lock.withLock { stamp > 0 && intent == stamp && !closed }
+    }
     var onVoiceError: (() -> Void)?
     func microphone(_ listening: Bool) {
+        onset = SpeechOnset()
         ctrl(lock.withLock { mic.change(listening, at: Clock.ms()) })
     }
     func acceptsSpeech(_ end: Double?) -> Bool {
@@ -56,21 +66,30 @@ final class Session {
     func currentAction(_ id: UInt32) -> Bool {
         !hands.pointerOnly || lock.withLock { windowFrames.current(id) }
     }
-    private func interrupt(stop: Bool = false) {
+    private func interrupt(stop: Bool = false, at stamp: Double = 0) {
         lock.withLock {
+            intent = stamp
             windowFrames.interrupt(stop: stop)
             mic.discardBefore(Clock.ms())
         }
+        speaker?.cancel(stamp)
         hands.drop()
     }
     func say(_ text: String, at: Double = Clock.ms(), after: Double? = nil) {
-        if hands.pointerOnly { interrupt() }
+        if hands.pointerOnly { interrupt(at: at) }
         var t = at; send(Kind.say, Data(bytes: &t, count: 8) + Data(text.utf8)); note(["said": text, "at": at, "lastSound": after ?? at]) }
     private var windowFrames = WindowFrames()
+    private var desktopFrames: [UInt32: DesktopStamp] = [:]
     private var lastWindowCheck = 0.0
     private var pieces: UInt32 = 0
     func audio(_ pcm: Data, _ at: Double) {
         guard acceptsSpeech(at) else { return }
+        if omni != nil && onset.push(pcm) {
+            // Suspend even while a tool is still generating. Keep the continuous PCM.
+            interrupt(at: at)
+            ctrl(["voice_begin": at])
+            onSpeechStart?()
+        }
         var n = pieces, t = at; pieces += 1
         send(Kind.audio, Data(bytes: &n, count: 4) + Data(bytes: &t, count: 8) + pcm)
     }
@@ -80,6 +99,10 @@ final class Session {
 
     func start() {
         if hands.pointerOnly { lock.withLock { windowFrames.interrupt(stop: true) } }
+        if let omni {
+            hands.units = (999, 999)
+            ctrl(["omni": 1, "execute": omni.execute == true, "voice": omni.voice == true])
+        }
         eyes.forget()
         ctrl(["utc_base_ms": Date().timeIntervalSince1970 * 1000 - Clock.ms()])
         Thread.detachNewThread { Thread.current.qualityOfService = .userInteractive; self.receive() }
@@ -101,7 +124,12 @@ final class Session {
         if f.payload.isEmpty && acted == sentActed && t - sentT < 95 { return }; sentT = t; sentActed = acted
         if hands.pointerOnly {
             guard eyes.valid(version, checkWindow: false) else { return }
-            lock.withLock { windowFrames.sent(n, version: version) }
+            let desktop = hands.pid == nil ? DesktopStamp.current() : nil
+            lock.withLock {
+                windowFrames.sent(n, version: version)
+                desktopFrames[n] = desktop
+                desktopFrames[n &- 600] = nil
+            }
         }
         var d = Data(capacity: 32 + f.payload.count); func put<T>(_ v: T) { withUnsafeBytes(of: v) { d.append(contentsOf: $0) } }
         put(n); put(t); put(f.whole ? UInt32.max : last); put(UInt16(Eyes.w)); put(UInt16(Eyes.h)); put(acted); let c = eyes.pointer(); put(c?.0 ?? UInt16.max); put(c?.1 ?? UInt16.max); d.append(f.payload); if loseNext, f.payload.starts(with: Data("H265".utf8)) { loseNext = false; note(["lost on purpose": n]) } else { send(Kind.frame, d) }
@@ -115,7 +143,23 @@ final class Session {
         while !closed {
             let r = gate.use(-1) { ln_recv(link, buf, UInt64(cap), 20_000, &i) }; if r == -1 { let mine = closed; closed = true; timer?.cancel(); if !mine { if hands.pointerOnly || hands.pid != nil { interrupt(stop: true) }; onClosed?() }; return }; if r != 1 || closed { continue }
             let t = Clock.ms(), d = Data(bytes: buf, count: Int(i.len))
-            if i.kind == Kind.tokens { tokens(d, t) } else if let o = (try? JSONSerialization.jsonObject(with: d)) as? [String: Any] {
+            if i.kind == Kind.speech {
+                if omni?.voice == true { speaker?.enqueue(d) }
+                continue
+            }
+            if i.kind == Kind.command {
+                guard omni != nil, d.count >= 20, d[8] == 1 else { continue }
+                let stamp = d.withUnsafeBytes { $0.loadUnaligned(as: Double.self) }
+                tokens(Data(d.dropFirst(8)), t, stamp: stamp)
+                continue
+            }
+            if i.kind == Kind.tokens {
+                if omni == nil { tokens(d, t) }
+            } else if let o = (try? JSONSerialization.jsonObject(with: d)) as? [String: Any] {
+                if let stamp = o["omni_at"] as? Double, omni != nil {
+                    if acceptsIntent(stamp) { onOmni?(stamp, o) }
+                    continue
+                }
                 if let p = o["pong"] as? Double, let at = o["at"] as? Double { if t - p < bestRtt { bestRtt = t - p; offset = at - (t + p) / 2; ctrl(["clock": Date().timeIntervalSince1970 * 1000 - Clock.ms(), "offset": offset, "rtt": bestRtt]) } }      // (for the server's log: wall clock = ours + clock, the server's = ours + offset)
                 else if o["voice_error"] as? Bool == true { onVoiceError?() }
                 else if let w = o["words"] as? String { onWords?(w) }
@@ -138,7 +182,7 @@ final class Session {
             }
         }
     }
-    private func tokens(_ d: Data, _ t: Double) {
+    private func tokens(_ d: Data, _ t: Double, stamp: Double? = nil) {
         func u32(_ i: Int) -> UInt32 { UInt32(d[i]) | UInt32(d[i + 1]) << 8 | UInt32(d[i + 2]) << 16 | UInt32(d[i + 3]) << 24 }
         guard let count = d.first else { return }
         var i = 1
@@ -154,6 +198,11 @@ final class Session {
             var a = had ?? { var a = Act(); a.rec = ["n": n, "frame": frame, "first": t, "t": sent, "steps": [[String: Any]]()]; return a }()
             if text.count > a.used {
                 let steps = a.reader.feed(text.dropFirst(a.used)); a.used = text.count
+                if let stamp, (!acceptsIntent(stamp) || omni?.execute != true || !fin ||
+                               i != d.count || !DuplexCommand.valid(text, steps: steps)) {
+                    a.bad = true
+                    ctrl(["error": "refused command", "act": Int(n), "did": Int(n), "done": Clock.ms()])
+                }
                 for s in steps {
                     if a.bad { continue }
                     if let e = hands.problem(s) {
@@ -164,9 +213,12 @@ final class Session {
                         note(["error": e, "of": Int(n)])
                         continue
                     }
+                    let desktop = lock.withLock { desktopFrames[frame] }
                     hands.run(s, valid: {
                         if !self.hands.pointerOnly { return true }
+                        if let stamp, !self.acceptsIntent(stamp) { return false }
                         guard let version, self.eyes.valid(version) else { return false }
+                        if self.hands.pid == nil, desktop?.permits(s, current: DesktopStamp.current()) != true { return false }
                         return self.lock.withLock { self.windowFrames.version(n, frame: frame) == version }
                     }, refused: {
                         guard self.hands.pointerOnly else { return }
@@ -202,7 +254,12 @@ final class Session {
             }
         }
     }
-    func stop() { interrupt(stop: true); ctrl(["stop": true]); note(["stopped": Clock.ms()]) }
+    func stop() {
+        let stamp = Clock.ms()
+        interrupt(stop: true)
+        ctrl(["stop": true, "stop_at": stamp])
+        note(["stopped": stamp])
+    }
     // Detach synchronously before another session can start using the same hands.
     // A superseded connection that never started owns only the link.
     func close(inBackground: Bool = false) {
@@ -211,6 +268,7 @@ final class Session {
             timer.cancel()
             self.timer = nil
             interrupt(stop: true)
+            speaker?.cancel(0, close: true)
         }
         if inBackground { DispatchQueue.global().async { self.finishClose() } }
         else { finishClose() }

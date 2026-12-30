@@ -28,6 +28,7 @@ final class Ears {
     var onWords: ((String) -> Void)?, onSentence: ((String, _ lastSound: Double, _ ended: Double) -> Void)?, onSound: ((AVAudioPCMBuffer, Double) -> Void)?
     var trace = false, local = true                           // local: the system's recognizer; else the sound goes to the server (`onPcm`), which does the rest
     var onPcm: ((Data, Double) -> Void)?
+    var duplex: DuplexAudio?
     nonisolated(unsafe) static var failNext = Int(num("micfails", 0))     // for a test
     private let q = DispatchQueue(label: "ears", qos: .userInteractive)
     private var format: AVAudioFormat?, conv: AVAudioConverter?
@@ -42,7 +43,16 @@ final class Ears {
     private var covered = 0.0, pushed = -1.0, pushedAt = 0.0, textAt = 0.0                                    // audio time the text reaches; the sound the silence was pushed for, and when
 
     func start(file: URL? = nil) async throws {
-        if !local { format = AVAudioFormat(commonFormat: .pcmFormatInt16, sampleRate: 16000, channels: 1, interleaved: true); try listen(file); return }
+        if !local {
+            format = AVAudioFormat(commonFormat: .pcmFormatInt16, sampleRate: 16000, channels: 1, interleaved: true)
+            if let duplex {
+                try duplex.microphone { [weak self] buffer, stamp in
+                    guard let self else { return }
+                    self.q.async { self.sound(buffer, stamp) }
+                }
+            } else { try listen(file) }
+            return
+        }
         #if compiler(>=6.2)
         guard let loc = await SpeechTranscriber.supportedLocale(equivalentTo: Locale(identifier: "en_US")) else { throw NSError(domain: "no speech recognition for English here", code: 1) }
         let t = SpeechTranscriber(locale: loc, transcriptionOptions: [], reportingOptions: [.volatileResults, .fastResults], attributeOptions: [.audioTimeRange])
@@ -83,6 +93,7 @@ final class Ears {
     var onDevice: (() -> Void)?                               // the user has chosen another microphone
     /// The microphone is let go (its light goes out); `start` begins afresh.
     func stop() {
+        duplex?.stopMicrophone()
         if let p = proc { AudioDeviceStop(device, p); AudioDeviceDestroyIOProcID(device, p); proc = nil }
         #if compiler(>=6.2)
         feed?.finish(); feed = nil
