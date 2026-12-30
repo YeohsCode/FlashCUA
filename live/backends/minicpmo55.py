@@ -33,7 +33,8 @@ def bind(runtime, options, previous=None):
 
 def payload(config):
     system, tools = gui.prompt(config["execute"], config["voice"], point_tools=config.get("point_tools", False),
-                               marks=config.get("marks", False), only_marks=config.get("only_marks", False))
+                               marks=config.get("marks", False), only_marks=config.get("only_marks", False),
+                               gallery=config.get("gallery", False))
     return protocol.init(system, tools, audio=config["voice"], slices=config["slices"], budget=config.get("budget"))
 
 
@@ -44,8 +45,9 @@ class Session(Duplex):
         # a client endpoint. Nothing from this disposable KV survives the socket.
         rgb = np.zeros((448, 448, 3), np.uint8)
         if options.get("marks"):
-            from omni.marks import label
-            rgb, _ = label(rgb)
+            from omni.marks import gallery, label
+            render = gallery if options.get("gallery") else label
+            rgb, _ = render(rgb)
         image = protocol.jpeg(rgb)
         async with asyncio.timeout(75), engine.connect(payload(options)) as ws:
             await ws.send_json(protocol.append("warm", protocol.SILENCE, image))

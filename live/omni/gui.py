@@ -35,7 +35,8 @@ POINTER = {"click": "单击", "double": "双击", "right": "右击", "move": "�
 POINT = {"point": {"type": "string", "description": "中心坐标 x,y，两个0到999之间的整数"}}
 
 
-def prompt(execute, voice, *, point_tools=False, marks=False, only_marks=False):
+def prompt(execute, voice, *, point_tools=False, marks=False, only_marks=False, gallery=False):
+    only_marks = only_marks or gallery
     marks = marks or only_marks
     pos = POINT if point_tools else XY
     end = {"end": {"type": "string", "description": "终点(x,y)"}} if point_tools else {"x2": POS, "y2": POS}
@@ -43,6 +44,10 @@ def prompt(execute, voice, *, point_tools=False, marks=False, only_marks=False):
     guide = (f"画面上的黄色小标签是位置编号。目标有编号时用 {marker} 选择目标旁边的编号。"
              "编号可能随画面变化。先确认当前目标再选择。") if marks else ""
     markers = [function(marker, "选择可见黄色编号对应的目标中心", {"id": {"type": "integer"}})] if marks else []
+    if gallery:
+        guide = (f"每帧上半部是真实桌面，下半部按行列出画面中小目标的放大图，每个放大图正下方的黄色数字是它的编号。"
+                 f"使用 {marker} 时，仔细找出对应的放大图，读出它正下方的编号。请勿选择无关目标。"
+                 "其他位置参数一律相对于上半部完整桌面。")
     if not execute:
         return CONTEXT + OBSERVE + guide, markers if only_marks else markers + [function("propose", "指出可见目标的位置，不执行动作", pos)]
     tools = [function(name, label + "可见位置", pos) for name, label in POINTER.items()]
@@ -58,7 +63,8 @@ def prompt(execute, voice, *, point_tools=False, marks=False, only_marks=False):
             "intent": {"type": "string", "enum": ["task", "question", "stop", "noise"]}}))
     if only_marks:
         tools = [tool for tool in tools if tool["function"]["name"] != "click"]
-        guide = "画面上的黄色小标签是位置编号。要单击时请用 click_mark 选择目标旁边的编号。"
+        if not gallery:
+            guide = "画面上的黄色小标签是位置编号。要单击时请用 click_mark 选择目标旁边的编号。"
     return CONTEXT + POLICY + (VOICE if voice else "") + guide, markers + tools
 
 

@@ -272,6 +272,27 @@ class DuplexSafety(unittest.IsolatedAsyncioTestCase):
         self.finish(2, "fresh")
         self.assertTrue(self.s.terminal)
 
+    async def test_reply_end_requires_a_current_observation_and_complete_turn(self):
+        self.s.o.update(execute=False, voice=False)
+        def end(reason="turn_eos"):
+            self.s._handle(dict(type="response.spoken.end", unit_index=0, reason=reason))
+        end()
+        self.assertFalse(self.link.rows)
+        self.s._handle(dict(type="response.spoken.delta", unit_index=0,
+                            steps=[{"kind":"text", "text":"example"}]))
+        end("listen")
+        self.assertEqual(len(self.link.rows), 1)
+        self.tool("begin")
+        end()
+        self.assertEqual(len(self.link.rows), 1)
+        self.tool("done", name="propose", args=dict(x=300,y=100))
+        end()
+        self.assertEqual(len(self.link.rows), 3)
+        self.assertTrue(json.loads(self.link.rows[-1][1])["reply_end"])
+        self.s._say(now(), 30., "change")
+        end()
+        self.assertEqual(len(self.link.rows), 3)
+
     async def test_bad_tool_xml_cannot_issue_input(self):
         self.tool("begin")
         self.s._handle(dict(type="response.tool_call.done", tool_call_id="a", unit_index=0,
@@ -305,6 +326,29 @@ class DuplexSafety(unittest.IsolatedAsyncioTestCase):
             self.tool(part, 1, "b", "click_mark", dict(id=key))
         self.assertEqual(self.link.rows[0][0], wire.COMMAND)
         self.assertEqual(len(self.link.rows), 1)
+
+    @unittest.skipUnless(importlib.util.find_spec("cv2"), "optional pixel labels")
+    async def test_gallery_retains_adjacent_candidates_and_original_screen_space(self):
+        from omni import marks
+        for vertical in (False, True):
+            rgb = np.full((736, 1280, 3), 212, dtype=np.uint8)
+            for k in range(18):
+                x = 100 + (0 if vertical else 34*k)
+                y = 80 + (34*k if vertical else 0)
+                rgb[y:y+27, x:x+27] = [20, 30, 100]
+            visible, choices = marks.gallery(rgb)
+            self.assertTrue(np.array_equal(rgb, visible[:736]))
+            self.assertGreater(visible.shape[0], 736)
+            self.assertEqual(list(choices.values()), marks.candidates(rgb))
+            self.assertEqual(len(choices), 18)
+            for k, box in choices.items():
+                self.assertTrue(np.all(rgb[box.y,box.x] == [20,30,100]))
+                x, y = box.point(1280,736)
+                self.assertLessEqual(max(x,y), 999)
+        _, observe = gui.prompt(False, False, gallery=True)
+        self.assertEqual([t["function"]["name"] for t in observe], ["propose_mark"])
+        control, _ = gui.prompt(True, False, gallery=True)
+        self.assertIn("click_mark", control)
 
     async def test_restrict_single_clicks_to_labelled_positions(self):
         _, tools = gui.prompt(True, False, only_marks=True)

@@ -302,11 +302,13 @@ import SwiftUI
                     self.state = .ready
                 } else if let p = event["proposal"] as? String {
                     self.result = "Proposed " + p + " / 999"
+                    self.endedAt = Clock.ms()
+                    self.state = .ready
+                } else if event["reply_end"] as? Bool == true, local.execute != true {
                     self.state = .ready
                 } else if let spoken = event["spoken"] as? String {
                     if self.fresh { self.words = ""; self.fresh = false }
                     self.words = String((self.words + spoken).suffix(350))
-                    if local.execute != true { self.state = .ready }
                 }
             } }
         }
@@ -721,7 +723,7 @@ final class KeyPanel: NSPanel { override var canBecomeKey: Bool { true } }
         model.typedOnly = model.boundApp != nil || args.contains("--typed-only") || model.local?.hasMicrophone == false
         if let endpoint = model.local, endpoint.omni {
             model.engine = "MiniCPM-o 5.5 · " + (endpoint.execute == true ? "Control" : "Observe") +
-                (endpoint.marks == true ? " · Marks" : "")
+                (endpoint.gallery == true ? " · Gallery" : endpoint.marks == true ? " · Marks" : "")
         } else { model.engine = opt("engine") ?? (model.local == nil ? nil : "MLX") }
         if model.typedOnly || model.local != nil { model.mic = false }
         let p = makePanel(); let v = p.contentView!

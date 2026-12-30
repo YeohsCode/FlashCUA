@@ -72,6 +72,44 @@ def label(rgb):
     return out, marks
 
 
+def gallery(rgb):
+    """Keep the entire frame above an enlarged contact sheet of the same pixels.
+
+    The tiles are observations, never extra screen space. All coordinates and
+    stale-region checks still refer to the original, unannotated video.
+    """
+    h, w = rgb.shape[:2]
+    marks = dict(enumerate(candidates(rgb), start=1))
+    if not marks:
+        return rgb, marks
+    cols = max(3, int(np.ceil(np.sqrt(len(marks)*1.45))))
+    rows = (len(marks)+cols-1)//cols
+    stride = max(1, w//cols)
+    line = max(1, round(stride*.36))
+    tile = stride + line
+    out = np.full((h+rows*tile, w, 3), 38, dtype=np.uint8)
+    out[:h] = rgb
+    for key, box in marks.items():
+        row, col = divmod(key-1, cols)
+        x, y = col*stride, h+row*tile
+        margin = max(1, round(stride*.02))
+        r = max(1, round(min(box.w, box.h)*.06))
+        roi = rgb[max(0,box.y-box.h//2-r):box.y+(box.h+1)//2+r,
+                  max(0,box.x-box.w//2-r):box.x+(box.w+1)//2+r]
+        scale = max(1, stride-2*margin)/max(roi.shape[:2])
+        a, b = max(1, round(roi.shape[1]*scale)), max(1, round(roi.shape[0]*scale))
+        left, top = x+(stride-a)//2, y+(stride-b)//2
+        out[top:top+b,left:left+a] = cv2.resize(roi, (a,b), interpolation=cv2.INTER_CUBIC)
+        font = cv2.FONT_HERSHEY_SIMPLEX
+        thick = max(1, round(stride*.032))
+        size = line/31.
+        (tw, th), _ = cv2.getTextSize(str(key), font, size, thick)
+        out[y+stride:y+tile, x+margin:x+stride-margin] = (255,229,16)
+        pos = (x+(stride-tw)//2, y+stride+(line+th)//2)
+        cv2.putText(out, str(key), pos, font, size, (0,0,0), thick, cv2.LINE_AA)
+    return out, marks
+
+
 def resolve(call, original, source, current, *, execute):
     """Resolve only the exact ID chosen by the model in the corresponding frame."""
     if type(call) is not dict or call.get("name") not in ("click_mark", "propose_mark"):

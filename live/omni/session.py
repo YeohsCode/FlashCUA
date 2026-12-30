@@ -54,6 +54,7 @@ class Duplex(FrameReceiver):
     def _reset_stream(self):
         self.counter = 0
         self.proof = None
+        self.response_intent = 0.
         self.inflight, self.units = {}, {}
         self.calls.clear()
         self.finished.clear()
@@ -294,10 +295,20 @@ class Duplex(FrameReceiver):
             self.calls.setdefault(ev["tool_call_id"], source)
         elif typ == "response.tool_call.done":
             self._call(ev, source)
+        elif typ == "response.spoken.end":
+            # An observation can start with speech before the actual proposal.
+            # A partial transcript or a "listen" transition is not a reply.
+            if (ev.get("reason") == "turn_eos" and not self.o["execute"] and source and
+                    self.intent and source.intent == self.intent == self.response_intent and
+                    not self.calls and not self.restart):
+                self.log.append(dict(unit=unit, at=now(), reply_end=1))
+                self._send(omni_at=self.intent, reply_end=True)
+                self.response_intent = 0.
         elif typ in ("response.spoken.delta", "response.spoken.delta.audio"):
             if not source or not self.intent or source.intent != self.intent or self.restart:
                 return
             if text := protocol.spoken(ev):
+                self.response_intent = self.intent
                 self.log.append(dict(unit=unit, at=now(), spoken=1))
                 self._send(omni_at=self.intent, spoken=text)
             if self.o["voice"] and ev.get("audio"):
@@ -320,8 +331,9 @@ class Duplex(FrameReceiver):
     def _image(self, origin, frame):
         rgb = pixels(frame)
         if self.o.get("marks"):
-            from .marks import label
-            rgb, origin.marks = label(rgb)
+            from .marks import gallery, label
+            render = gallery if self.o.get("gallery") else label
+            rgb, origin.marks = render(rgb)
         return protocol.jpeg(rgb)
 
     async def _write(self, ws):

@@ -23,11 +23,13 @@ def synthetic(x, y, confirmed=False):
 
 
 async def probe(instance, cfg, x, y):
-    system, tools = gui.prompt(True, cfg.voice, point_tools=cfg.point_tools, marks=cfg.marks, only_marks=cfg.only_marks)
+    system, tools = gui.prompt(True, cfg.voice, point_tools=cfg.point_tools, marks=cfg.marks, only_marks=cfg.only_marks,
+                               gallery=cfg.gallery)
     raw = [synthetic(x, y, value) for value in (False, True)]
-    if cfg.marks or cfg.only_marks:
-        from omni.marks import label
-        labelled = [label(image) for image in raw]
+    if cfg.marks or cfg.only_marks or cfg.gallery:
+        from omni.marks import gallery, label
+        render = gallery if cfg.gallery else label
+        labelled = [render(image) for image in raw]
         raw = [image for image, boxes in labelled]
         report(labels=[(key, mark.x, mark.y) for key, mark in labelled[0][1].items()])
     payload = wire.init(system, tools, audio=cfg.voice, slices=cfg.slices, budget=cfg.budget or None)
@@ -65,7 +67,7 @@ async def probe(instance, cfg, x, y):
                         raise RuntimeError("duplicate tool ID")
                     calls.add(uid)
                     try:
-                        if (cfg.marks or cfg.only_marks) and call and call.get("name") == "click_mark":
+                        if (cfg.marks or cfg.only_marks or cfg.gallery) and call and call.get("name") == "click_mark":
                             key = call.get("arguments", {}).get("id")
                             box = labelled[int(confirmed)][1].get(key) if type(key) is int else None
                             if not box or set(call["arguments"]) != {"id"}:
@@ -129,6 +131,7 @@ if __name__ == "__main__":
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--point-tools", action="store_true")
     mode.add_argument("--marks", action="store_true")
+    mode.add_argument("--gallery", action="store_true")
     mode.add_argument("--only-marks", action="store_true", help="ablate unlabelled single clicks")
     parser.add_argument("--budget", type=int, default=0)
     parser.add_argument("--high", type=int, default=10500)

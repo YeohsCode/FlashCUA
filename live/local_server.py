@@ -31,6 +31,8 @@ def endpoint(run, port, key, *, omni=None):
             data.update(asr="omni-v1", voice=omni["voice"], execute=omni["execute"])
             if omni.get("marks"):
                 data.update(marks=True)
+            if omni.get("gallery"):
+                data.update(gallery=True)
         with os.fdopen(os.open(private, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "w") as f:
             json.dump(data, f)
         os.link(private, path)
