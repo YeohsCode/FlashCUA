@@ -1,6 +1,6 @@
 # FlashCUA 接入 MiniCPM-o 5.5 的本地实施计划
 
-2026-12-30 · 待实施 · Apple M4 Pro，64 GiB 统一内存，macOS 15.5
+2026-12-30 · 实施中，详见[实测记录](MINICPM-O-5.5-RESULTS.md) · Apple M4 Pro，64 GiB 统一内存，macOS 15.5
 
 ## 要验证的结论
 
@@ -30,9 +30,9 @@
 
 ### 1　冻结基线与验证本地引擎
 
-- [ ] 在个人 fork 建独立开发分支。记录公共客户端的提交、已有工作区差异、签名和权限、编译工具链、模型版本及校验值。保护原 Live.app、Qwen4 权重、未保存的旧稿及其他分支。对照测试开始时，先用同一份客户端跑下文 A 组，失败也保留证据。
-- [ ] 核对 [OpenBMB 官方 GGUF 文件](https://huggingface.co/openbmb/MiniCPM-o-5_5-gguf/tree/main)与[引擎版本](https://github.com/OpenBMB/llama.cpp-omni/tree/de250a94fbeb31711891e702b12963002bf676a7)。除主权重外，配齐视觉、音频、TTS、投影层、Token2Wav 和匹配的语音缓存。先验编译与磁盘余量，再下载。使用独立目录、可续传分块和校验清单，长下载每分钟核对落盘字节与进程。
-- [ ] 单实例运行，只监听回环。先用非敏感素材分别测试普通双工、开启工具调用的双工，各连续运行至少 5 分钟。两组保持相同输入、分辨率和上下文设置。验证引擎能接收音视频、返回可播放语音，并在说话时发出一个无副作用的工具调用、接收回执、继续对话。此阶段不接管桌面。
+- [x] 在个人 fork 建独立开发分支。记录公共客户端的提交、已有工作区差异、签名和权限、编译工具链、模型版本及校验值。保护原 Live.app、Qwen4 权重、未保存的旧稿及其他分支。对照测试开始时，先用同一份客户端跑下文 A 组，失败也保留证据。
+- [x] 核对 [OpenBMB 官方 GGUF 文件](https://huggingface.co/openbmb/MiniCPM-o-5_5-gguf/tree/main)与[引擎版本](https://github.com/OpenBMB/llama.cpp-omni/tree/de250a94fbeb31711891e702b12963002bf676a7)。除主权重外，配齐视觉、音频、TTS、投影层、Token2Wav 和匹配的语音缓存。先验编译与磁盘余量，再下载。使用独立目录、可续传分块和校验清单，长下载每分钟核对落盘字节与进程。
+- [x] 单实例运行，只监听回环。先用非敏感素材分别测试普通双工、开启工具调用的双工，各连续运行至少 5 分钟。两组保持相同输入、分辨率和上下文设置。验证引擎能接收音视频、返回可播放语音，并在说话时发出一个无副作用的工具调用、接收回执、继续对话。此阶段不接管桌面。
 - [ ] 记录启动、首音、首个完整工具调用、每秒输入所需计算时间、待处理音频时长、画面年龄、内存峰值及交换空间增量。按真实时间送入音视频，不能等上一轮完成才开始计算下一秒。
 
 **通过条件**　开启工具调用后，稳定阶段平均处理速度至少跟上输入，队列无持续增长，语音可连续播放，工具回执能影响下一次输出。若失败，分开测视觉编码、语音生成、工具推理与内存开销，每轮只改一个变量。关闭工具调用可用于定位瓶颈，不能算联调通过。
@@ -47,8 +47,8 @@ FlashCUA 服务端  解码视频流、关联时序、校验动作、回传执行
 llama.cpp-omni  视听理解、KV Cache、规划、工具调用、语音合成
 ```
 
-- [ ] 在[后端注册表](backends/__init__.py)和 [server.py](server.py) 接入 `LIVE_ENGINE=minicpmo55`。实现 `client`、`bind`、预热、运行与关闭。把现有 MLX 专用的回环校验、私有端点、禁用额外 ASR、数值日志策略提取为两种本地后端共用的设置。只有实际握手和能力探测成功才显示就绪。旧客户端遇到未知能力时拒绝启动该模式。
-- [ ] 按[官方工具调用测试](https://github.com/OpenBMB/llama.cpp-omni/blob/de250a94fbeb31711891e702b12963002bf676a7/tools/omni/test/test_fc_ws.py)实现专用会话。初始化一次，启用 `fc_duplex`、`input_mode=omni`、语音输出和通用 GUI 工具。用 `input.append` 持续送入媒体，独立接收输出。验证 `input.standalone_event` 能正确表达用户文字和改口，不能把用户文字伪装成工具结果。
+- [x] 在[后端注册表](backends/__init__.py)和 [server.py](server.py) 接入 `LIVE_ENGINE=minicpmo55`。实现 `client`、`bind`、预热、运行与关闭。把现有 MLX 专用的回环校验、私有端点、禁用额外 ASR、数值日志策略提取为两种本地后端共用的设置。只有实际握手和能力探测成功才显示就绪。旧客户端遇到未知能力时拒绝启动该模式。
+- [x] 按[官方工具调用测试](https://github.com/OpenBMB/llama.cpp-omni/blob/de250a94fbeb31711891e702b12963002bf676a7/tools/omni/test/test_fc_ws.py)实现专用会话。初始化一次，启用 `fc_duplex`、`input_mode=omni`、语音输出和通用 GUI 工具。用 `input.append` 持续送入媒体，独立接收输出。验证 `input.standalone_event` 能正确表达用户文字和改口，不能把用户文字伪装成工具结果。
 - [ ] [Eyes.swift](mac/Sources/Live/Eyes.swift) 继续按 Live 的节奏采集主屏。逐帧解码 HEVC 和增量瓦片，完整还原后再挑选最新有效画面。按官方约 1 秒的输入单元对齐连续音频和视频时间戳。保留 `input_id → unit_index → frame_id` 对照。计量从采集到动作生效的时延，区分采集频率与模型实际看见的帧率。
 - [ ] [Ears.swift](mac/Sources/Live/Ears.swift) 上传原始 PCM。按固定引擎版本核对采样率、声道和封装。静音时按协议补静音单元。接收 `response.spoken.delta` 及音频增量，通过独立有序下行分片送回 Mac，支持序号、有限缓冲、停止清空和回声抑制。打断与停止消息始终优先于播放。
 

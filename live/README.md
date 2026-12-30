@@ -2,7 +2,7 @@
 
 Live has a Swift panel on macOS, a [Windows panel and CLI](WINDOWS.md) and a command-line client for Linux. A Rust link transports frames, microphone samples or text, and streamed actions. The [server](server.py) runs a shared [session loop](session.py) with the selected [inference backend](backends/). Live handles one active session. A new connection can replace an older connection.
 
-For local Qwen4 vision on Apple Silicon, see [MLX on macOS](MLX.md). This fork adds a Metal backend and a window-bound typed client. The accelerator profiles below describe the upstream server configurations.
+For local Apple Silicon inference, see [Qwen4 MLX](MLX.md) and [MiniCPM-o 5.5 on Metal](MINICPM-O-5.5.md). The latter uses the full desktop, with optional native duplex speech and gated input. See the [test results](MINICPM-O-5.5-RESULTS.md) before enabling control. The accelerator profiles below describe the upstream server configurations.
 
 ## Profiles
 
