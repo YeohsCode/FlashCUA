@@ -104,7 +104,9 @@ class Engine:
 
 @asynccontextmanager
 async def engine(*, fc=True, mode="capacity", high=0, low=0,
-                 context=16384, validated=False, synthetic_log=None):
+                 context=16384, slices=1, validated=False, synthetic_log=None):
+    if type(slices) is not int or not 1 <= slices <= 9:
+        raise ValueError("invalid vision slice budget")
     root = Path(os.environ["OMNI_MODEL"]).expanduser().resolve()
     binary = Path(os.environ["OMNI_SERVER"]).expanduser().resolve(strict=True)
     if not validated:
@@ -121,7 +123,8 @@ async def engine(*, fc=True, mode="capacity", high=0, low=0,
         raise FileNotFoundError("Build in the pinned OpenBMB source tree with the default voice")
     with tempfile.TemporaryDirectory(prefix="live-o55-") as tmp:
         env = settings(mode, high, low) | {"LIVE_OMNI_KEY": key, "TMPDIR": tmp,
-                                           "OMNI_O5_DEFAULT_REF_AUDIO": str(ref)}
+                                           "OMNI_O5_DEFAULT_REF_AUDIO": str(ref),
+                                           "OMNI_SLICE_CAP": str(slices)}
         started = time.monotonic()
         # Only the offline synthetic benchmark may capture the engine's raw diagnostics.
         process = await asyncio.create_subprocess_exec(

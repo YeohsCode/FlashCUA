@@ -63,7 +63,35 @@
                      close_reason = "prefill_failed";
                      goto cleanup;
                  }
-@@ -2764,7 +2755,6 @@
+@@ -2371,7 +2362,6 @@
+             const auto t_prefill_end = std::chrono::steady_clock::now();
+             const double prefill_ms = elapsed_ms(t_prefill_start, t_prefill_end);
+             stamp_progress(); // prefill finished
+-            const int fc_unit_index = octx->fc_unit_index;
+ 
+             // The dedicated FC writer streams events while this handler waits for
+             // both segments. Only a successful non-spoken decode commits the unit.
+@@ -2415,6 +2405,9 @@
+                 return;
+             }
+             {
++                // Prefill runs asynchronously. Only the completed decode owns
++                // the current unit index (before decode it can still be -1).
++                const int fc_unit_index = octx->fc_unit_index;
+                 // Per-Unit metrics event on the FC realtime stream.
+                 const int steps = octx->fc_last_non_spoken_steps.load(std::memory_order_relaxed);
+                 json m;
+@@ -2432,6 +2425,9 @@
+                 m["prefill_submit_ms"] = prefill_ms;
+                 m["generate_ms"] = generate_ms;
+                 m["kv_cache_length"] = octx->n_past;
++                m["live_kv_cells"] = omni_live_kv_cells(octx);
++                m["live_window_events"] = octx->o5_window.events;
++                m["live_window_units"] = octx->o5_window.units.size();
+                 m["non_spoken_steps"] = steps >= 0 ? json(steps) : json();
+                 m["cost_llm_ms"] = nullptr;
+                 m["cost_tts_prep_ms"] = nullptr;
+@@ -2764,7 +2760,6 @@
              }
  
              stamp_input(); // frame queued: /live can tell idle from stalled
@@ -71,11 +99,10 @@
              int input_index = ++msg_counter;
              double prefill_ms = 0.0;
              int turn_vision_slices = parsed_input.video_frames_b64.empty() ? 0 : 1;
-@@ -2786,18 +2776,6 @@
-                 }
+@@ -2787,18 +2782,6 @@
                  return ev;
              };
--
+ 
 -            // Write audio to temp WAV
 -            if (!parsed_input.audio_b64.empty()) {
 -                tmp_files.audio_path = TempMediaFiles::write_audio_wav(
@@ -87,10 +114,11 @@
 -                tmp_files.image_path = TempMediaFiles::write_image_jpeg(
 -                    parsed_input.video_frames_b64[0], temp_dir, input_index);
 -            }
- 
+-
              // Prefill
              {
-@@ -2807,9 +2785,7 @@
+                 int max_slice = parsed_input.max_slice_nums;
+@@ -2807,9 +2790,7 @@
                  }
                  const auto t_prefill_start = std::chrono::steady_clock::now();
                  std::lock_guard<std::mutex> lock(octx_mutex);
@@ -101,7 +129,7 @@
                      close_reason = "prefill_failed";
                      goto cleanup;
                  }
-@@ -2817,11 +2793,6 @@
+@@ -2817,11 +2798,6 @@
              }
              stamp_progress(); // prefill finished
  
@@ -146,7 +174,22 @@
                      const int base = ctx->duplex_mode && event->round_idx < 0
                              ? ctx->wav_turn_base.load() : std::max(0, event->round_idx) * 1000;
                      auto path = dir + "/wav_" + std::to_string(base + wav_index++) + ".wav";
-@@ -14712,6 +14705,19 @@
+@@ -13756,7 +13749,13 @@
+             std::chrono::high_resolution_clock::now() - t_ns0).count();
+         print_with_timestamp("[prof] llm decode (fc non-spoken) n_past=%d->%d tokens=%d ms=%.1f steps=%d\n",
+                              n_past_ns0, n_past_after_decode, n_past_after_decode - n_past_ns0, ns_ms, used);
+-        fc_finish_unit_kv_window(ctx_omni);
++        // The FC spoken path returns ahead of the normal O5 window handler.
++        // Enforce the native policy only after the non-spoken slot closes.
++        if (ctx_omni->o5_window.cfg.mode == O5WindowMode::KV_SURGERY) {
++            o5_window_enforce(ctx_omni);
++        } else {
++            fc_finish_unit_kv_window(ctx_omni);
++        }
+     }
+     return true;
+ }
+@@ -14712,6 +14711,19 @@
  // ============================================================================
  // ===== END DUPLEX PIPELINE ==================================================
  // ============================================================================
@@ -166,7 +209,16 @@
  
  bool stream_prefill(struct omni_context * ctx_omni, std::string aud_fname, std::string img_fname, int index, int max_slice_nums, std::string text) {
  
-@@ -15963,24 +15969,8 @@
+@@ -14904,6 +14916,8 @@
+                 LOG_ERR("O5 FC: system prefill failed\n");
+                 return false;
+             }
++            // FC has no voice suffix after its system/tool definitions.
++            ctx_omni->o5_window.prefix_end = ctx_omni->n_past;
+             ctx_omni->ctx_prefix_len = ctx_omni->n_past;
+             ctx_omni->ctx_previous_tokens.clear();
+             ctx_omni->ctx_previous_text.clear();
+@@ -15963,23 +15977,7 @@
          }
      }
  
@@ -187,11 +239,10 @@
 -            fclose(f);
 -        }
 -    }
- 
 +
+ 
      auto * sess = new DuplexSession();
      sess->running.store(true);
-     sess->debug_dir = debug_dir.empty() ? std::string("./") : debug_dir;
 --- a/tools/omni/omni.h
 +++ b/tools/omni/omni.h
 @@ -1054,6 +1054,10 @@

@@ -210,7 +210,8 @@ async def replay(instance, ws, pcm, cfg):
                     raise RuntimeError("duplicate metrics")
                 metrics_seen.add(u)
                 costs.append(metrics["wall_clock_ms"])
-                values = {k: metrics[k] for k in ("kv_cache_length", "vision_tokens", "vision_slices",
+                values = {k: metrics[k] for k in ("kv_cache_length", "live_kv_cells", "live_window_events",
+                          "live_window_units", "vision_tokens", "vision_slices",
                           "non_spoken_steps", "generate_ms", "cost_llm_ms", "cost_tts_ms",
                           "cost_tts_prep_ms", "cost_token2wav_ms") if k in metrics}
                 report(unit=u, t=t, age=elapsed, cost=costs[-1], **values)
@@ -250,7 +251,7 @@ async def main(cfg):
     report(config=vars(cfg), initial_swap_mib=start_swap)
     # This program never consumes user input, a microphone or a desktop frame.
     async with engine(fc=cfg.fc, mode=cfg.window, high=cfg.high, low=cfg.low,
-                      context=cfg.context, validated=cfg.verified,
+                      context=cfg.context, slices=cfg.slices, validated=cfg.verified,
                       synthetic_log=sys.stderr if cfg.inspect else None) as instance:
         report(startup=instance.startup_s, pid=instance.process.pid)
         payload = wire.init(SYSTEM, [LOOKUP], fc=cfg.fc, audio=not cfg.mute,
