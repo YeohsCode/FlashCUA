@@ -7,6 +7,7 @@ import CoreGraphics
 struct WindowFrames {
     private var frames: [UInt32: Int] = [:]
     private var latest: UInt32 = 0, cancelled: UInt32 = 0
+    private var stopped = false
 
     mutating func sent(_ frame: UInt32, version: Int) {
         frames[frame] = version
@@ -17,15 +18,17 @@ struct WindowFrames {
         return version(action, frame: frame)
     }
     func version(_ action: UInt32, frame: UInt32) -> Int? {
-        action > cancelled ? frames[frame] : nil
+        current(action) ? frames[frame] : nil
     }
+    func current(_ action: UInt32) -> Bool { !stopped && action > cancelled }
     mutating func interrupt(stop: Bool = false) {
         cancelled = latest
+        stopped = stop
         if stop { frames.removeAll() }
     }
 }
 
-/// Restrictions specific to an agent addressing one background window.
+/// Enforce the same pointer-only policy on a bound window and the local desktop.
 enum WindowInput {
     static func problem(_ step: Step, units: (Double, Double)) -> String? {
         // Enforce pointer navigation at the delivery boundary too. The
@@ -40,15 +43,15 @@ enum WindowInput {
         guard held.isEmpty else { return "Use the pointer without modifiers" }
         switch name {
         case "key", "keydown", "keyup", "mousedown", "mouseup", "type":
-            return "Use pointer navigation and literal text in window mode"
+            return "Use pointer navigation and literal text only"
         case "click", "right", "middle", "double", "triple", "move", "drag", "scroll":
             let coords = name == "scroll" ? args.dropFirst() : args[...]
             if coords.isEmpty && name != "scroll" {
-                return "Give the target position in the bound window"
+                return "Give the target position in the captured image"
             }
             for (i, v) in coords.enumerated() {
                 guard let n = Double(v), n.isFinite, n >= 0, n <= (i % 2 == 0 ? units.0 : units.1)
-                else { return "Target outside the bound window" }
+                else { return "Target outside the captured image" }
             }
         default: break
         }

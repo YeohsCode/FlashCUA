@@ -6,6 +6,24 @@ import Speech
 /// The microphone (or a file played at its own speed), always listening: what is being said, and where a sentence ends.
 /// A sentence ends when it has been silent for `limit` ms and the recognizer's text has caught up with the last sound.
 final class Ears {
+    static var microphoneStatus: String {
+        switch AVCaptureDevice.authorizationStatus(for: .audio) {
+        case .authorized: return "authorized"
+        case .notDetermined: return "notDetermined"
+        case .denied: return "denied"
+        case .restricted: return "restricted"
+        @unknown default: return "unknown"
+        }
+    }
+
+    /// Only called after the user explicitly pressed the microphone button.
+    static func allowMicrophone() async -> Bool {
+        switch AVCaptureDevice.authorizationStatus(for: .audio) {
+        case .authorized: return true
+        case .notDetermined: return await AVCaptureDevice.requestAccess(for: .audio)
+        default: return false
+        }
+    }
     var limit = 200.0, early = 100.0                          // ms of silence that end a sentence; ms after which the recognizer gets a second of silence in one go: it works in blocks of about a second, and this completes the block at once
     var onWords: ((String) -> Void)?, onSentence: ((String, _ lastSound: Double, _ ended: Double) -> Void)?, onSound: ((AVAudioPCMBuffer, Double) -> Void)?
     var trace = false, local = true                           // local: the system's recognizer; else the sound goes to the server (`onPcm`), which does the rest

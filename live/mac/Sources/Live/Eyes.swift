@@ -140,7 +140,7 @@ final class Eyes: NSObject, SCStreamOutput, SCStreamDelegate {
               let status = a[.status] as? Int, let st = SCFrameStatus(rawValue: status) else { return }
         switch st {
         case .blank, .suspended, .stopped:
-            if lock.withLock({ bound != nil }) { blind(source: s) }
+            blind(source: s)
             return
         case .complete: break
         default: return // Idle windows can keep their last valid image.

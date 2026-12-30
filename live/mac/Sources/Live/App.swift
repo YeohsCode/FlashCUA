@@ -33,11 +33,12 @@ import SwiftUI
     @Published var ms = ""
     @Published var typed = ""
     @Published var mic = true
+    @Published private(set) var requestingMic = false
     @Published var problem = ""
     @Published var level = 0.0                                // how loud the microphone is, 0...1
     @Published var result = "" { didSet { if !result.isEmpty { words = "" }; keepResult() } }   // what it did or found, once it is done: under the pill until the next request, or 20 s
     @Published var failed = false
-    var listening: Bool { state != .off && mic }
+    var listening: Bool { state != .off && mic && (local == nil || session != nil) }
     var chip: (String, Bool)? { !problem.isEmpty ? (problem, true) : words.isEmpty ? nil : (words, false) }
     private var fading: DispatchWorkItem?, resultFading: DispatchWorkItem?
     private(set) var pending: String?
@@ -62,7 +63,8 @@ import SwiftUI
     }
 
     func start() {
-        hands = Hands(area: { [eyes] in eyes.area }, pid: testWindow); let d = UserDefaults.standard
+        hands = Hands(area: { [eyes] in eyes.area }, pid: testWindow, pointerOnly: local != nil || testWindow != nil)
+        let d = UserDefaults.standard
         if let boundApp {
             hands.window = { [eyes] in eyes.window }
             hands.canPost = { !boundApp.isTerminated && WindowBinding.inBackground(boundApp.processIdentifier) }
@@ -95,7 +97,24 @@ import SwiftUI
         }
         ears.onWords = { w in Task { @MainActor in if self.listening { self.words = w } } }
         ears.onSentence = { t, last, end in Task { @MainActor in if self.listening { self.say(t, at: end) } } }
-        ears.local = UserDefaults.standard.string(forKey: "voice") == "mac"; ears.onPcm = { d, t in Task { @MainActor in guard self.listening else { return }; self.level = min(1, Model.loudness(d) / 5000); if let s = self.session { for (d, t) in self.early { s.audio(d, t) }; self.early = []; s.audio(d, t) } else { self.early.append((d, t)); if self.early.count > 500 { self.early.removeFirst() } } } }
+        // A local endpoint advertises its own recognizer. Use Live's PCM
+        // path regardless of the user's preference for other servers.
+        ears.local = local == nil && d.string(forKey: "voice") == "mac"
+        ears.onPcm = { d, t in Task { @MainActor in
+            guard self.listening else { return }
+            if self.local != nil {
+                guard let s = self.session, s.acceptsSpeech(t) else { return }
+                s.audio(d, t)
+            } else if let s = self.session {
+                for (buffer, end) in self.early { s.audio(buffer, end) }
+                self.early = []
+                s.audio(d, t)
+            } else {
+                self.early.append((d, t))
+                if self.early.count > 500 { self.early.removeFirst() }
+            }
+            self.level = min(1, Model.loudness(d) / 5000)
+        } }
         if AXIsProcessTrusted(), testWindow == nil || CGPreflightListenEventAccess() { key = StopKey { [weak self] in self?.stop() } }
         eyes.onBlind = { [weak self] in Task { @MainActor in self?.seeAgain() } }
         NotificationCenter.default.addObserver(forName: NSApplication.didChangeScreenParametersNotification, object: nil, queue: .main) { [weak self] _ in MainActor.assumeIsolated { self?.seeAgain(); if opt("shots") == nil, let p = LiveApp.panel, !NSScreen.screens.contains(where: { $0.visibleFrame.intersects(p.frame) }) { LiveApp.home() } } }
@@ -151,6 +170,10 @@ import SwiftUI
             micSays("The microphone is unavailable on this server. Typing works.")
             return
         }
+        if local != nil {
+            guard Ears.microphoneStatus == "authorized" else { microphoneDenied(); return }
+            session?.microphone(true)
+        }
         micTurn += 1; let mine = micTurn, before = micTask, e = ears, f = testSound.map { URL(fileURLWithPath: $0) }
         micTask = Task.detached {
             await before?.value
@@ -159,7 +182,11 @@ import SwiftUI
             }
         }
     }
-    private func deaf() { micTurn += 1; let before = micTask, e = ears; micTask = Task.detached { await before?.value; e.stop() } }
+    private func deaf() {
+        if local?.asr == "1" { session?.microphone(false) }
+        micTurn += 1; let before = micTask, e = ears
+        micTask = Task.detached { await before?.value; e.stop() }
+    }
     private func wantsMic(_ n: Int) -> Bool { running && screenReady && listening && n == micTurn }
     private func micSays(_ t: String?) { if let t { problem = t } else if problem.hasPrefix("The microphone") { problem = "" } }
     private var seeTurn = 0
@@ -230,12 +257,13 @@ import SwiftUI
         s.onClosed = { [weak s] in Task { @MainActor in
             guard let s, self.session === s else { return }
             self.session = nil
+            if self.local != nil { self.level = 0; self.deaf() }
             s.close(inBackground: true)
             self.state = .lost
             self.retry()
         } }
-        s.onAction = { [weak s] _, text, fin in Task { @MainActor in
-            guard let s, self.session === s else { return }
+        s.onAction = { [weak s] id, text, fin in Task { @MainActor in
+            guard let s, self.session === s, s.currentAction(id) else { return }
             if text != "«noop!»" { self.action = text }
             if fin {
                 if let e = Model.ending(text) {
@@ -252,9 +280,15 @@ import SwiftUI
             if self.fresh { self.words = ""; self.fresh = false }
             self.words += w
         } }
-        s.onHeard = { [weak s] t in Task { @MainActor in
-            guard let s, self.session === s else { return }
+        s.onHeard = { [weak s] t, end in Task { @MainActor in
+            guard let s, self.session === s, self.listening, s.acceptsSpeech(end) else { return }
+            self.beginRequest()
             self.result = ""; self.words = t; self.fresh = true; self.state = .working
+        } }
+        s.onVoiceError = { [weak s] in Task { @MainActor in
+            guard let s, self.session === s, self.local != nil, self.mic else { return }
+            self.mute()
+            self.micSays("The microphone is off. Local speech recognition failed. Typing works.")
         } }
         s.onStuck = { [weak s] limit in Task { @MainActor in
             guard let s, self.session === s else { return }
@@ -274,6 +308,9 @@ import SwiftUI
         }
         s.start()
         s.ctrl(["after_action": true])
+        if local?.asr == "1" {
+            if listening { hear() } else { s.microphone(false) }
+        }
         if let t = pending { pending = nil; say(t) }
     }
     private func retry() {
@@ -293,13 +330,18 @@ import SwiftUI
             problem = ""
         }
         let t = typed.trimmingCharacters(in: .whitespacesAndNewlines); typed = ""; guard !t.isEmpty else { return }; LiveApp.giveBackKeys()
+        beginRequest()
+        if session != nil { say(t) } else { pending = pending.map { $0 + "\n" + t } ?? t; result = ""; words = t; if state == .off { mic = false; toggle() } }
+    }
+    private func beginRequest() {
+        if problem.hasPrefix("Stopped at the ") { problem = "" }
+        if !mic { micSays(nil) }
         if state != .working && pending == nil {
             startedAt = Clock.ms()
             endedAt = nil
             stopped = false
             failed = false
         }
-        if session != nil { say(t) } else { pending = pending.map { $0 + "\n" + t } ?? t; result = ""; words = t; if state == .off { mic = false; toggle() } }
     }
     private func mute() {
         mic = false
@@ -309,13 +351,32 @@ import SwiftUI
         micSays(nil)
     }
     func micButton() {
-        guard !typedOnly else { return }
-        if state == .off { mic = true; toggle() }
-        else if mic { mute() }
-        else { mic = true; hear() }
+        guard !typedOnly, !requestingMic else { return }
+        if state != .off && mic { mute(); return }
+        guard Model.allowsVoice(local: local == nil && ears.local, endpoint: endpoint) else {
+            mic = false
+            micSays("The microphone is unavailable on this server. Typing works.")
+            return
+        }
+        requestingMic = true
+        let epoch = connectionEpoch
+        Task {
+            let allowed = await Ears.allowMicrophone()
+            guard requestingMic, epoch == connectionEpoch else { return }
+            requestingMic = false
+            guard allowed else { microphoneDenied(); return }
+            micSays(nil)
+            mic = true
+            if state == .off { toggle() } else { hear() }
+        }
+    }
+    private func microphoneDenied() {
+        mute()
+        micSays("The microphone is off. Allow microphone access in Privacy & Security to use voice. Typing works.")
     }
     func close() { if state == .off { NSApp.terminate(nil) } else { toggle() } }
     func stop() {
+        requestingMic = false
         stopped = true
         // Escape is global, including while the panel is paused. Only a
         // connection failure schedules a retry and can enter .lost.
@@ -326,6 +387,7 @@ import SwiftUI
         if testWindow == nil { Overlay.shared.reset() }
     }
     func toggle() {
+        requestingMic = false
         connectionEpoch += 1
         if state == .off {
             let epoch = connectionEpoch
@@ -338,6 +400,7 @@ import SwiftUI
             }
         } else {
             let s = session
+            if local?.asr == "1" { s?.microphone(false) }
             session = nil
             state = .off
             pending = nil
@@ -398,7 +461,7 @@ struct Pill: View {
                                 if m.listening { Circle().fill(.white.opacity(0.16)).frame(width: 26, height: 26).scaleEffect(0.75 + m.level * 0.6) }
                                 Image(systemName: m.listening ? "mic.fill" : "mic").font(.system(size: 15, weight: .regular)).foregroundStyle(m.listening ? Color.white : Color.white.opacity(0.6))
                             }.frame(width: 26, height: 26).contentShape(Circle())
-                        }.buttonStyle(.plain).help(m.listening ? "Stop listening" : "Talk")
+                        }.buttonStyle(.plain).disabled(m.requestingMic).help(m.listening ? "Stop listening" : "Talk")
                     }
                     if working || (m.typedOnly && m.state == .connecting) {
                         Button { m.stop() } label: { RoundedRectangle(cornerRadius: 2.5, style: .continuous).fill(.black).frame(width: 9, height: 9).frame(width: 26, height: 26).background(Circle().fill(.white)) }
@@ -540,7 +603,7 @@ final class KeyPanel: NSPanel { override var canBecomeKey: Bool { true } }
     private static func showPanel() {
         model.typedOnly = model.boundApp != nil || args.contains("--typed-only")
         model.engine = opt("engine") ?? (model.local == nil ? nil : "MLX")
-        if model.typedOnly { model.mic = false }
+        if model.typedOnly || model.local != nil { model.mic = false }
         let p = makePanel(); let v = p.contentView!
         if opt("shots") == nil && !args.contains("--fuzz") { p.orderFrontRegardless() }; panel = p; model.start()
         if args.contains("--fuzz"), let w = model.testWindow, let i = (CGWindowListCopyWindowInfo([.optionAll], kCGNullWindowID) as? [[String: Any]])?.first(where: { $0[kCGWindowOwnerPID as String] as? pid_t == w && (($0[kCGWindowBounds as String] as? [String: Double])?["Width"] ?? 0) > 200 }), let r = CGRect(dictionaryRepresentation: i[kCGWindowBounds as String] as! CFDictionary) {

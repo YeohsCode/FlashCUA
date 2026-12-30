@@ -8,11 +8,16 @@ final class Hands {
     let pid: pid_t?                           // only to this process, without moving the real pointer (tests); nil: the whole machine
     var window: (() -> WindowBinding?)?
     var canPost: (() -> Bool)?
+    let pointerOnly: Bool
     private var target: WindowBinding?
+    private var desktopFrameValid: (() -> Bool)?
+    private var desktopRelease: CGEventType?
     private var rejected = false
     private var inputEpoch = 0  // only accessed on q
     private var inputCurrent: Bool {
-        guard let target else { return true }
+        guard let target else {
+            return !pointerOnly || (!rejected && lock.withLock { epoch == inputEpoch } && desktopFrameValid?() == true)
+        }
         return !rejected && lock.withLock { epoch == inputEpoch } && target == window?() && (canPost?() ?? true)
     }
     private var editing: WindowBinding?
@@ -37,7 +42,7 @@ final class Hands {
     }
     let dry: Bool
     static let mark: Int64 = 0x4C495645       // on every event of ours, so that the stop key only reacts to the user's
-    private let q = DispatchQueue(label: "hands", qos: .userInteractive), src = CGEventSource(stateID: .hidSystemState)
+    private let q = DispatchQueue(label: "hands", qos: .userInteractive), src: CGEventSource?
     private var at = CGPoint.zero, epoch = 0
     /// What keydown! and mousedown! hold down until keyup! and mouseup! (only touched on q). Dropping lets go of all of it.
     private var heldKeys: [(String, CGKeyCode)] = [], heldFlags: CGEventFlags = [], mouseHeld = false, repeating: DispatchSourceTimer?
@@ -50,7 +55,12 @@ final class Hands {
     var pointer: CGPoint { at }
     private var userAt: CGPoint?, steps = 0
     private static let pointing: Set<String> = ["click", "right", "middle", "double", "triple", "move", "mousedown", "drag", "scroll"], restoring: Set<String> = ["click", "right", "middle", "double", "triple", "drag", "scroll"]
-    init(area: @escaping () -> CGRect, pid: pid_t? = nil, dry: Bool = false) { self.area = area; self.pid = pid; self.dry = dry; at = pid == nil ? CGEvent(source: nil)?.location ?? .zero : .zero; src?.localEventsSuppressionInterval = 0 }
+    init(area: @escaping () -> CGRect, pid: pid_t? = nil, dry: Bool = false, pointerOnly: Bool = false) {
+        self.area = area; self.pid = pid; self.dry = dry; self.pointerOnly = pointerOnly
+        src = dry ? nil : CGEventSource(stateID: .hidSystemState)
+        at = pid == nil && !dry ? CGEvent(source: nil)?.location ?? .zero : .zero
+        src?.localEventsSuppressionInterval = 0
+    }
 
     /// Drops everything that has not been carried out yet.
     func drop(keepEditing: Bool = false) {
@@ -70,10 +80,12 @@ final class Hands {
             guard self.lock.withLock({ e == self.epoch }) else { refused?(); return }
             let binding = self.window?()
             guard self.window == nil || binding != nil, valid?() ?? true else { refused?(); return }
+            if self.pointerOnly, self.problem(s) != nil { refused?(); return }
             self.inputEpoch = e
             self.target = binding
+            self.desktopFrameValid = valid
             self.rejected = false
-            defer { self.target = nil }
+            defer { self.target = nil; self.desktopFrameValid = nil }
             guard self.inputCurrent else { refused?(); return }
             if self.dry { self.preview(s) } else { self.perform(s) }
             guard !self.rejected, self.lock.withLock({ e == self.epoch }) else { refused?(); return }
@@ -98,7 +110,27 @@ final class Hands {
                 (recipient ?? target).address(e)
             }
             e.postToPid(pid)
-        } else { e.post(tap: .cghidEventTap) }
+        } else {
+            if pointerOnly {
+                // A correction may arrive during a drag or a long text run.
+                // Finish only the up event paired with our own down event.
+                if e.type == desktopRelease {
+                    desktopRelease = nil
+                } else {
+                    guard inputCurrent else { rejected = true; return }
+                    switch e.type {
+                    case .keyDown: desktopRelease = .keyUp
+                    case .leftMouseDown: desktopRelease = .leftMouseUp
+                    case .rightMouseDown: desktopRelease = .rightMouseUp
+                    case .otherMouseDown: desktopRelease = .otherMouseUp
+                    case .keyUp, .leftMouseUp, .rightMouseUp, .otherMouseUp, .flagsChanged:
+                        rejected = true; return
+                    default: break
+                    }
+                }
+            }
+            e.post(tap: .cghidEventTap)
+        }
     }
     private func gap(_ ms: Double) { usleep(UInt32(ms * 1000)) }
     private func point(_ a: [String], _ i: Int) -> CGPoint? {
@@ -153,6 +185,9 @@ final class Hands {
         for k in 1...n { mouse(d, b, Int64(k), f); gap(target == nil ? 4 : 24); mouse(u, b, Int64(k), f); if k < n { gap(target == nil ? 20 : 52) } }
     }
     /// What is wrong with a step, in words for the model; nil if it can be carried out. A step with an error is not carried out at all.
+    func problem(_ s: Step) -> String? {
+        Self.problem(s) ?? (pointerOnly ? WindowInput.problem(s, units: units) : nil)
+    }
     static func problem(_ s: Step) -> String? {
         if case .bad(let t) = s { return "\(t) is not a RIL event" }
         guard case .event(let n, let a, let held) = s else { return nil }
@@ -270,7 +305,9 @@ final class Hands {
                 continue
             }
             var u = Array(line.element.utf16)[...]
-            while !u.isEmpty { var n = min(20, u.count); if n < u.count, UTF16.isLeadSurrogate(u[u.startIndex + n - 1]) { n -= 1 }; let c = Array(u.prefix(n)); u = u.dropFirst(n)
+            while !u.isEmpty {
+                guard inputCurrent else { rejected = true; return }
+                var n = min(20, u.count); if n < u.count, UTF16.isLeadSurrogate(u[u.startIndex + n - 1]) { n -= 1 }; let c = Array(u.prefix(n)); u = u.dropFirst(n)
                 for down in [true, false] { let e = CGEvent(keyboardEventSource: src, virtualKey: 0, keyDown: down); e?.flags = []; if down { e?.keyboardSetUnicodeString(stringLength: c.count, unicodeString: c) }; post(e) }; gap(1) }
         }
     }

@@ -10,16 +10,14 @@ func num(_ n: String, _ d: Double) -> Double { opt(n).flatMap(Double.init) ?? d 
 func fail(_ s: String) -> Never { FileHandle.standardError.write((s + "\n").data(using: .utf8)!); exit(1) }
 func save(_ log: [[String: Any]], _ path: String) { if let d = try? JSONSerialization.data(withJSONObject: log) { try? d.write(to: URL(fileURLWithPath: path)) } }
 
-// The development preview is deliberately limited to the background panel.
-// An incomplete invocation must never enter a full-desktop or test mode.
+// Launch in a single explicit scope, never a fallback desktop or test mode.
 if mode == "access" {
-    print("screen=\(CGPreflightScreenCaptureAccess()) accessibility=\(AXIsProcessTrusted())")
+    print("screen=\(CGPreflightScreenCaptureAccess()) accessibility=\(AXIsProcessTrusted()) microphone=\(Ears.microphoneStatus)")
     exit(0)
 }
-if Bundle.main.bundleIdentifier == "dev.openlive.mac.preview" || opt("endpoint") != nil {
-    guard mode == "app", opt("window") != nil, opt("endpoint") != nil,
-          opt("relay") == nil, opt("hear") == nil, opt("shots") == nil, !args.contains("--fuzz") else {
-        fail("Expected app --window <PID or bundle ID> --endpoint <absolute path>")
+if Bundle.main.bundleIdentifier == "dev.openlive.mac.preview" || opt("endpoint") != nil || args.contains("--desktop") {
+    guard LocalEndpoint.validLaunch(mode: mode, arguments: args) else {
+        fail("Expected app (--desktop | --window <PID or bundle ID>) --endpoint <absolute path>")
     }
 }
 nonisolated(unsafe) var finished: Double?
@@ -116,7 +114,7 @@ case "run":                                                   // a session witho
     s.start(); s.ctrl(["settle_ms": num("settle", 0), "after_action": !args.contains("--free")]); if let x = opt("options"), let o = try? JSONSerialization.jsonObject(with: Data(x.utf8)) { s.ctrl(["options": o]) }; usleep(400_000); if let x = opt("say") { s.say(x) }
     let ears = Ears(); ears.limit = num("limit", 200)
     if let x = opt("hear") {                                   // a sound file instead of the microphone; --mac: the recognizer of this Mac, else the server's
-        ears.local = args.contains("--mac"); ears.onPcm = { d, t in s.audio(d, t) }; s.onHeard = { t in print(String(format: "%7.0f  heard: %@", Clock.ms() - t0, t)) }
+        ears.local = args.contains("--mac"); ears.onPcm = { d, t in s.audio(d, t) }; s.onHeard = { t, _ in print(String(format: "%7.0f  heard: %@", Clock.ms() - t0, t)) }
         ears.onSentence = { t, last, end in print(String(format: "%7.0f  heard: %@", Clock.ms() - t0, t)); s.say(t, at: end, after: last) }
         Task { do { try await ears.start(file: URL(fileURLWithPath: x)) } catch { fail("speech: \(error)") } }
     }

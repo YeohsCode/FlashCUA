@@ -7,6 +7,24 @@ struct LocalEndpoint: Decodable {
     let key: String
     let asr: String
 
+    /// A missing or mistyped --window must never silently enable the desktop.
+    /// Only the interactive panel is available through a local endpoint.
+    static func validLaunch(mode: String, arguments: [String]) -> Bool {
+        guard mode == "app" else { return false }
+        var seen = Set<String>(), iterator = arguments.makeIterator()
+        while let flag = iterator.next() {
+            guard seen.insert(flag).inserted else { return false }
+            switch flag {
+            case "--desktop", "--require-access", "--typed-only": continue
+            case "--window", "--endpoint", "--size", "--tick", "--engine":
+                guard let value = iterator.next(), !value.isEmpty, !value.hasPrefix("--") else { return false }
+                if flag == "--tick", !(Double(value).map { (1...60000).contains($0) } ?? false) { return false }
+            default: return false
+            }
+        }
+        return seen.contains("--endpoint") && (seen.contains("--desktop") != seen.contains("--window"))
+    }
+
     static func read(_ path: String) -> LocalEndpoint? {
         guard path.hasPrefix("/"), !path.utf8.contains(0) else { return nil }
         let descriptor = open(path, O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK)
@@ -17,7 +35,7 @@ struct LocalEndpoint: Decodable {
               (info.st_mode & S_IFMT) == S_IFREG, info.st_mode & 0o077 == 0,
               let data = try? handle.read(upToCount: 4097), data.count <= 4096,
               let endpoint = try? JSONDecoder().decode(Self.self, from: data),
-              endpoint.asr == "0", !endpoint.key.isEmpty, !endpoint.key.utf8.contains(0),
+              ["0", "1"].contains(endpoint.asr), !endpoint.key.isEmpty, !endpoint.key.utf8.contains(0),
               endpoint.relay.hasPrefix("127.0.0.1:"),
               let port = UInt16(endpoint.relay.dropFirst("127.0.0.1:".count)),
               port > 0, endpoint.relay == "127.0.0.1:\(port)" else { return nil }

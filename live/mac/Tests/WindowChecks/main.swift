@@ -11,6 +11,22 @@ import Foundation
 import CoreGraphics
 import CoreVideo
 
+let endpoint = ["--endpoint", "/private/example/endpoint.json"]
+func launches(_ flags: [String], mode: String = "app") -> Bool {
+    LocalEndpoint.validLaunch(mode: mode, arguments: endpoint + flags)
+}
+precondition(launches(["--desktop", "--size", "1280x736", "--tick", "100", "--engine", "Local MLX"]))
+precondition(launches(["--window", "com.example.Test", "--require-access"]))
+precondition(launches(["--window", "100", "--typed-only"]))
+precondition(!launches([]) && !launches(["--desktop", "--window", "100"]))
+precondition(!launches(["--desktop"], mode: "run") && !launches(["--window"]))
+precondition(!LocalEndpoint.validLaunch(mode: "app", arguments: ["--desktop"]))
+for invalid in [["--desktop"], ["--relay", "remote"], ["--tick", "nan"], ["--fuzz"],
+                ["--shots", "x"], ["--hear", "x"], ["--say", "x"], ["--hid"], endpoint] {
+    precondition(!launches(["--desktop"] + invalid))
+}
+print("Passed explicit desktop/window scope and local CLI checks")
+
 let parent = CGRect(x: 100, y: 341, width: 1600, height: 900)
 let sheet = CGRect(x: 470, y: 567, width: 860, height: 448)
 let video = CGSize(width: 1280, height: 736)
@@ -125,11 +141,27 @@ func checkLocalEndpoint() throws {
     try write(key: "")
     precondition(LocalEndpoint.read(path.path) == nil)
     try write(asr: "1")
+    precondition(LocalEndpoint.read(path.path)?.asr == "1")
+    try write(asr: "yes")
     precondition(LocalEndpoint.read(path.path) == nil)
 }
 try checkLocalEndpoint()
 precondition(setenv("LIVE_LOOPBACK", "1", 1) == 0 && ln_loopback() == 1)
 print("Passed private endpoint and loopback checks")
+
+var mic = MicrophoneGate()
+precondition(!mic.accepts(1))
+let enabled = mic.change(true, at: 100)
+precondition(enabled["mic"] as? Bool == true && enabled["mic_at"] as? Double == 100)
+precondition(!mic.accepts(nil) && !mic.accepts(99) && !mic.accepts(.nan))
+precondition(mic.accepts(100) && mic.accepts(145))
+let muted = mic.change(false, at: 150)
+precondition(muted["mic"] as? Bool == false && !mic.accepts(145) && !mic.accepts(155))
+_ = mic.change(true, at: 300)
+precondition(!mic.accepts(145) && !mic.accepts(299) && mic.accepts(300))
+mic.discardBefore(320)
+precondition(!mic.accepts(319) && mic.accepts(321))
+print("Passed microphone control and stale audio/transcript checks")
 
 var versions = WindowFrames()
 versions.sent(17, version: 3)
@@ -140,17 +172,53 @@ precondition(versions.observe(2, frame: 17) == 3)
 versions.interrupt(stop: true)
 precondition(versions.observe(3, frame: 17) == nil)
 versions.sent(18, version: 4)
-precondition(versions.observe(4, frame: 18) == 4)
+precondition(versions.observe(4, frame: 18) == nil)
+versions.interrupt()
+precondition(versions.observe(4, frame: 18) == nil && versions.observe(5, frame: 18) == 4)
 print("Passed interrupted, reused and retired frame checks")
+
+// Exercise the real input queue in dry mode. Do not construct an event source.
+let hands = Hands(area: { CGRect(origin: .zero, size: video) }, dry: true, pointerOnly: true)
+precondition(hands.problem(.event("key", ["return"], [])) != nil)
+precondition(hands.problem(.event("click", ["10","10"], ["cmd"])) != nil)
+precondition(hands.problem(.event("script", [], [])) != nil)
+precondition(hands.problem(.text("文字 and plain text")) == nil)
+let parked = DispatchSemaphore(value: 0), resumeQueue = DispatchSemaphore(value: 0)
+let retired = DispatchSemaphore(value: 0)
+var refused = 0, delivered = 0
+hands.afterInputs { _ in
+    parked.signal()
+    precondition(resumeQueue.wait(timeout: .now() + 3) == .success)
+}
+precondition(parked.wait(timeout: .now() + 3) == .success)
+func enqueue(_ step: Step, current: Bool = true) {
+    hands.run(step, valid: { current }, refused: { refused += 1 }) { _ in delivered += 1 }
+}
+enqueue(.text("cancel me"))
+hands.drop()
+enqueue(.event("key", ["return"], []))
+enqueue(.event("click", ["100", "20"], []), current: false)
+enqueue(.text("correction"))
+hands.afterInputs { _ in retired.signal() }
+resumeQueue.signal()
+precondition(retired.wait(timeout: .now() + 3) == .success)
+precondition(refused == 3 && delivered == 1)
+print("Passed dry desktop cancellation, input policy and ordered receipt checks")
 
 // Like PanelTests, stay on the main actor for this whole check and cancel
 // the queued connection before it can start. Never instantiate a panel.
 MainActor.assumeIsolated {
     let panel = Model()
+    panel.local = LocalEndpoint(relay: "127.0.0.1:9000", key: "test", asr: "0")
+    panel.mic = false
+    panel.micButton()
+    precondition(!panel.requestingMic && !panel.mic && panel.state == .off)
+    panel.local = LocalEndpoint(relay: "127.0.0.1:9000", key: "test", asr: "1")
     panel.typedOnly = true
     panel.mic = false
     panel.micButton()
-    precondition(!panel.mic && panel.state == .off)
+    precondition(!panel.mic && !panel.requestingMic && panel.state == .off)
+    panel.typedOnly = false
     panel.typed = "  Example  "
     panel.send()
     precondition(panel.pending == "Example" && panel.state == .connecting && !panel.listening)
