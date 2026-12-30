@@ -205,7 +205,7 @@ class ZoomSession(unittest.IsolatedAsyncioTestCase):
 
     async def test_editable_click_requires_fresh_video_and_live_focus(self):
         from omni.accessibility import Hit
-        for case in ("fresh", "stale", "focus_moved", "corrected"):
+        for case in ("fresh", "stale", "across_click", "other_source", "focus_moved", "corrected"):
             self.setup_session()
             s = self.s
             s.ax = MagicMock(protected=True)
@@ -223,21 +223,95 @@ class ZoomSession(unittest.IsolatedAsyncioTestCase):
             await s._ax_feedback(s.units[1])
             self.assertEqual(s.ax.read.call_count, 1)
             s.ax.read.return_value["sameEditor"] = case != "focus_moved"
-            s.calls["b"] = s.units[0 if case == "stale" else 1]
-            event = dict(self.ev, tool_call_id="b", unit_index=1,
+            s.calls["b"] = s.units[0 if case in ("stale", "across_click", "other_source", "focus_moved") else 1]
+            if case == "other_source":
+                from copy import copy
+                s.calls["b"] = copy(s.units[0])
+            event = dict(self.ev, tool_call_id="b", unit_index=0 if case == "stale" else 1,
                          call=dict(name="type_text", arguments={"text": "sample"}))
             result = await s._label_result(event)
             if case == "corrected":
                 s._say(now(), 12., "different task")
             s._handle(event, result)
-            self.assertEqual(len(self.commands()), 2 if case == "fresh" else 1, case)
-            if case == "fresh":
+            granted = case in ("fresh", "across_click")
+            self.assertEqual(len(self.commands()), 2 if granted else 1, case)
+            if granted:
                 self.assertEqual(s.delivery.binding, "one")
-            elif case == "stale":
+            elif case in ("stale", "other_source"):
                 self.assertEqual(s.events[-1]["content"]["status"], "ax_stale_frame")
             elif case == "focus_moved":
                 self.assertEqual(s.events[-1]["content"]["reason"], "wrong_editor")
             self.assertEqual(s.icon_attempts, 0)
+
+    async def test_recheck_transient_focus_on_new_frame_and_no_retype_hint(self):
+        from omni.accessibility import Hit
+        self.setup_session()
+        s = self.s
+        s.ax = MagicMock(protected=True)
+        s.ax.locate.return_value = Hit("editor", "AXTextField", (120, 84, 88, 26), binding="editor1")
+        s._handle(self.ev, await s._label_result(self.ev))
+        s.delivery.done = 102.
+        s.latest.n, s.latest.t, s.latest.acted = 1, 103., 1
+        s._check_delivery()
+        s.ax.read.return_value = dict(status="ok", window=True, protected=False, secure=False,
+            focus="AXScrollArea", display=[1280, 736], bundle="editor", focusBox=[120, 84, 88, 26],
+            binding="editor1", sameEditor=False, sameWindow=True)
+        self.assertTrue(await s._ax_feedback(Source.capture(s.latest, s.intent)))
+        self.assertNotEqual(s.ax_checked, 1)
+        s.wake.clear()
+        s.latest.n, s.latest.t = 2, 203.
+        s._frame(s.latest, s.latest.raw)
+        self.assertTrue(s.wake.is_set())
+        s.units[1] = Source.capture(s.latest, s.intent)
+        s.ax.read.return_value.update(focus="AXTextField", sameEditor=True)
+        self.assertFalse(await s._ax_feedback(s.units[1]))
+        s.ax.read.assert_called_with("state", "editor1")
+        self.assertEqual(s.ax_checked, 1)
+        self.assertIn("type_text", str(s.events[-1]))
+        for role in ("AXTextField", "AXComboBox", "AXTextArea"):
+            s.ax.read.return_value["focus"] = role
+            s.calls[role] = s.units[1]
+            event = dict(self.ev, tool_call_id=role, unit_index=1,
+                         call=dict(name="type_text", arguments={"text": "a\nb"}))
+            s._handle(event, await s._label_result(event))
+            if role != "AXTextArea":
+                self.assertEqual(s.events[-1]["content"]["reason"], "single_line")
+                self.assertEqual(len(self.commands()), 1)
+        self.assertEqual(len(self.commands()), 2)
+        s.delivery.done = 220.
+        s.latest.n, s.latest.t, s.latest.acted = 3, 240., 2
+        s._check_delivery()
+        await s._ax_feedback(Source.capture(s.latest, s.intent))
+        self.assertNotIn("type_text", str(s.events[-1]))
+
+    async def test_failed_retarget_revokes_previous_editor_and_unwritten_completion(self):
+        from omni.accessibility import Hit
+        self.setup_session()
+        s = self.s
+        s.ax = MagicMock(protected=True)
+        s.ax.locate.return_value = Hit("editor", "AXTextArea", (120, 84, 88, 26), binding="one")
+        s._handle(self.ev, await s._label_result(self.ev))
+        s.delivery.done = 102.
+        s.latest.n, s.latest.t, s.latest.acted = 1, 103., 1
+        s._check_delivery()
+        s.units[1] = Source.capture(s.latest, s.intent)
+        s.calls["select"] = s.units[1]
+        s._handle(dict(self.ev, tool_call_id="select", unit_index=1), ("label_missing", None))
+        self.assertIsNone(s.proof.field)
+        s.calls["input"] = s.units[1]
+        event = dict(self.ev, tool_call_id="input", unit_index=1,
+                     call=dict(name="type_text", arguments={"text": "sample"}))
+        s._handle(event, await s._label_result(event))
+        self.assertEqual(s.events[-1]["content"]["reason"], "no_field_click")
+        self.assertEqual(len(self.commands()), 1)
+        for status in ("done", "answer"):
+            s.calls[status] = s.units[1]
+            s._handle(dict(event, tool_call_id=status,
+                           call=dict(name="finish", arguments={"status":status, "summary":"OK"})))
+            self.assertFalse(s.terminal)
+            self.assertEqual(s.events[-1]["content"]["status"], "text_not_delivered")
+        s._say(now(), 14., "different task")
+        self.assertFalse(s.unwritten)
 
     async def test_standard_read_only_ax_proposal_has_no_marker_id(self):
         from omni.accessibility import Hit

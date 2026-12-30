@@ -130,7 +130,9 @@ def with_accessibility(system, tools, execute):
         named.insert(0, function("find_app", "通过 Dock 单击打开或切换到应用",
                                  {"name": {"type": "string", "description": "应用名"}}))
         system += ("需要切换应用时先调用 find_app，等新画面确认后操作。"
-                   "仅当返回 icon_sheet 时才按编号悬停。当前台应用正确时直接操作可见控件。")
+                   "仅当返回 icon_sheet 时才按编号悬停。当前台应用正确时直接操作可见控件。"
+                   "编辑时优先使用反馈中的编辑区原名，不翻译名称。每次先选择一个编辑区，"
+                   "确认获取焦点后只输入该区域的内容。核对实际写入结果再继续。")
     for entry in tools:
         tool = entry["function"]
         if tool["name"] in ("propose_target", "find_app"):

@@ -27,6 +27,8 @@ class Delivery:
     menu: str = ""
     field: tuple | None = None
     binding: str = ""
+    retry_frame: int | None = None
+    focus_confirmed: bool = False
 
 
 class StopRun(RuntimeError):
@@ -74,6 +76,7 @@ class Duplex(FrameReceiver):
 
     def _reset_stream(self):
         self.ax_pending = None
+        self.unwritten = False
         self.ax_checked = self.ax_launch = -1
         self.icon_attempts = 0
         self.hovered.clear()
@@ -124,7 +127,7 @@ class Duplex(FrameReceiver):
         if not self._pin_size((frame.w, frame.h)):
             self._stop_geometry()
             return
-        if self.latest is None:
+        if self.latest is None or (self.proof and self.proof.retry_frame is not None):
             self.wake.set()
         self.latest = frame
         if self.delivery:
@@ -132,6 +135,7 @@ class Duplex(FrameReceiver):
 
     def _cancel(self):
         self.ax_pending = None
+        self.unwritten = False
         self.ax_checked = self.ax_launch = -1
         self.icon_request = self.hover = None
         self.icon_attempts = 0
@@ -231,6 +235,8 @@ class Duplex(FrameReceiver):
             changed = pending.source.change(current) > .0002
             self.repeat.observe(pending.action.program, changed)
             self.proof = pending
+            if pending.action.kind == "type":
+                self.unwritten = False
             status = "inspect_tooltip" if self.hover and pending.action.kind == "move" else "delivered"
             if not pending.menu:
                 self._answer(pending.call, status, screen_changed=changed, needs_visual_check=True)
@@ -276,12 +282,27 @@ class Duplex(FrameReceiver):
         if (self.closed or original.size != self.frame_size or source.size != self.frame_size or
                 self.latest is None or (self.latest.w, self.latest.h) != self.frame_size):
             return self._reject(call_id, "frame_size_mismatch")
+        call = ev.get("call")
+        # A failed attempt to move to a different control must not leave
+        # permission to type into the previous editor (including visual hits).
+        if self.ax and self.proof and (ev.get("error") or type(call) is not dict or
+                call.get("name") not in ("type_text", "finish", "voice_intent")):
+            self.proof.field = None
+            self.proof.binding = ""
         if ev.get("error"):
             return self._reject(call_id, gui.parse_failure(ev["error"]))
-        call = ev.get("call")
         selected = None
         other = (self.zoom and self.o["execute"] and type(call) is dict and
                  call.get("name") in ("finish", "voice_intent", "type_text"))
+        if self.ax and type(call) is dict and call.get("name") == "type_text":
+            self.unwritten = True
+            if label_result and label_result[0] == "verified_post_click":
+                if label_result[1] is not self.proof or self.delivery:
+                    return self._reject(call_id, "focus_changed")
+                # The text arguments finished on a fresh, confirmed view.
+                # No pointer coordinate from the earlier unit is reused.
+                original = source
+                print("o5 type_after_click=1", flush=True)
         if (self.hover and not other and (self.delivery or not self.proof or original.marks or
                 original.acted != self.n or source.acted != self.n)):
             return self._reject(call_id, "wait_for_post_hover_frame")
@@ -301,10 +322,18 @@ class Duplex(FrameReceiver):
             return self._reject(call_id, "wait_for_application")
         if self.ax and label_result and label_result[0].startswith("ax_"):
             if label_result[0] != "ax_hit":
+                if label_result[0] == "ax_stale_frame":
+                    print(f"o5 rejected=ax_stale_frame unit={self.next_unit-1}", flush=True)
+                    self.log.append(dict(rejected=1, at=now()))
+                    return self._answer(call_id, "ax_stale_frame",
+                                        instruction="输入开始于点击之前，未写入。请看新画面，焦点正确时重新输入。")
                 if label_result[0] == "ax_not_editable":
                     reason = label_result[1]
                     self.log.append(dict(rejected=1, at=now()))
                     print(f"o5 rejected=ax_not_editable reason={reason} unit={self.next_unit-1}", flush=True)
+                    if reason == "single_line":
+                        return self._answer(call_id, "ax_not_editable", reason=reason,
+                                            instruction="单行编辑框不接受换行。整段未输入。")
                     return self._answer(call_id, "ax_not_editable", reason=reason,
                                         instruction="正文未输入。先在新画面中选择正确的编辑区，确认进入编辑后再输入。")
                 if label_result[0] not in ("ax_not_ready", "ax_stale_frame"):
@@ -472,6 +501,8 @@ class Duplex(FrameReceiver):
         if self.delivery:
             return self._reject(call_id, "pending_delivery")
         if action.kind == "finish":
+            if self.unwritten and action.status in ("done", "answer"):
+                return self._reject(call_id, "text_not_delivered")
             if action.status == "done":
                 last = self.proof
                 if (not self.enabled or not last or self.lost or last.number != self.n or self.ax_launch == self.n or
@@ -520,6 +551,11 @@ class Duplex(FrameReceiver):
         if ax_hit:
             role = "展开菜单" if ax_hit.parent else ax_hit.role
             self._send(omni_at=self.intent, spoken=f" 〔{role} · {name[:36]}〕")
+        if action.kind == "type":
+            # Diagnostics only. Never emit the model's text or the field name.
+            body = call["arguments"]["text"]
+            repeated = any(len(line) > 1 and line == line[:len(line)//2]*2 for line in body.splitlines())
+            print(f"o5 text_length={len(body)} lines={body.count(chr(10))+1} repeated_line={int(repeated)}", flush=True)
         self._dispatch(call_id, source, action, ax_hit, name if ax_hit and ax_hit.parent else "",
                        bool(selected), is_label, hover, tooltip_click)
         if self.ax and not ax_hit and not tooltip_click and action.kind in ("click", "double"):
@@ -648,18 +684,36 @@ class Duplex(FrameReceiver):
             if not self.proof or not self.proof.field:
                 return "ax_not_editable", "no_field_click"
             proof = self.proof
-            if original.acted != self.n or original.captured < getattr(proof, "done", 0):
-                return "ax_stale_frame", None
+            # FC can begin the next tool within the click's decode unit.
+            # Only literal text can continue across that *one* boundary.
+            # Require the completed call to observe the click on a later unit,
+            # with positive focus feedback and another live destination check.
+            early = original.acted != self.n or original.captured < getattr(proof, "done", 0)
+            if early:
+                current = self.units.get(ev.get("unit_index"))
+                if (current is None or original is not getattr(proof, "source", None)
+                        or proof.action.kind != "click" or self.ax_checked != proof.number
+                        or proof.number != self.n or original.acted != self.n-1
+                        or current.intent != self.intent or current.acted != proof.number
+                        or current.captured < proof.done or current.frame <= original.frame
+                        or not proof.focus_confirmed or now()-proof.sent > 6000):
+                    return "ax_stale_frame", None
             # Acknowledged delivery does not establish text focus. Check again
             # immediately before input, even after a positive view update.
             started = now()
-            state = await asyncio.to_thread(self.ax.read, "state")
+            state = await asyncio.to_thread(self.ax.read, "state", getattr(proof, "binding", ""))
             if self.proof is not proof or original.intent != self.intent or self.lost:
                 return "ax_not_ready", None
             status = self._focus(proof, state, original.size, started)
             if status != "ready":
                 return "ax_not_editable", status
-            return None
+            args = call.get("arguments")
+            text = args.get("text") if isinstance(args, dict) else None
+            # Live implements line breaks with Return. In a single-line
+            # control this can submit the form or move focus mid-delivery.
+            if state["focus"] in ("AXTextField", "AXComboBox") and isinstance(text, str) and "\n" in text:
+                return "ax_not_editable", "single_line"
+            return ("verified_post_click", proof) if early else None
         field = "name" if name == "find_app" else "target"
         args = call.get("arguments")
         fields = {field, "x", "y"} if visual else {field}
@@ -765,14 +819,26 @@ class Duplex(FrameReceiver):
         # its keyboard destination without traversing the entire window again.
         if proof.field:
             started = now()
-            state = await asyncio.to_thread(self.ax.read, "state")
+            state = await asyncio.to_thread(self.ax.read, "state", getattr(proof, "binding", ""))
             if (self.proof is not proof or origin.intent != self.intent or self.lost or
                     self.terminal or self.closed or not self.enabled):
                 return
             status = self._focus(proof, state, origin.size, started)
+            if (proof.action.kind != "type" and status in ("not_editing", "wrong_editor")
+                    and proof.retry_frame is None):
+                # Selection can precede insertion focus. Recheck once on the
+                # next Live frame, without sleeping or replaying an action.
+                proof.retry_frame = origin.frame
+                return True
+            proof.retry_frame = None
+            proof.focus_confirmed = status == "ready"
             self.ax_checked = proof.number
-            note = ("所选编辑区已取得输入焦点。需要填写时调用 type_text。" if status == "ready" else
-                    "所选区域尚未确认可编辑，请核对焦点和新画面。")
+            if proof.action.kind == "type":
+                note = "已投递输入，请在新画面核对实际内容和位置，不要重复输入。"
+            elif status == "ready":
+                note = "所选编辑区已取得输入焦点。需要填写时调用 type_text。"
+            else:
+                note = "所选区域尚未确认可编辑，请核对焦点和新画面。"
             self.events.append(protocol.standalone(f"live-ax-{self.intent:.6f}-{proof.number}", note))
             return
         state = await asyncio.to_thread(self.ax.read, "names", "",
@@ -983,7 +1049,14 @@ class Duplex(FrameReceiver):
                 return
             name = str(self.counter)
             if origin.intent == self.intent:
-                await self._ax_feedback(origin)
+                retry_focus = await self._ax_feedback(origin)
+                if retry_focus and pace:
+                    if self.latest is frame and not self.closed and not self.restart:
+                        try:
+                            await asyncio.wait_for(self.wake.wait(), TypedPacer.MAX_FRAME_AGE_MS/1000)
+                        except asyncio.TimeoutError:
+                            raise StopRun("no_video") from None
+                    continue
                 await self._view_feedback(origin, frame)
                 if self.restart or self.closed:
                     return

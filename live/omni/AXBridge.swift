@@ -91,8 +91,8 @@ private func dock(_ target: String, _ scope: String) -> Record {
 // serializes queries. Compare identities, never titles or file paths.
 private var originalWindows: [AXUIElement] = []
 
-// One opaque identity for the latest named editor. Never expose an AX object,
-// window name or field value to the model. Replacing the target revokes it.
+// Only the session sees the opaque identity. A lookup may be rejected before
+// the client clicks it, so it must not displace the last confirmed target.
 private struct EditorBinding {
     let token = UUID().uuidString
     let window: AXUIElement
@@ -101,10 +101,22 @@ private struct EditorBinding {
     func matches(_ focus: AXUIElement) -> Bool {
         if CFEqual(focus, node) || editor.map({ CFEqual(focus, $0) }) == true { return true }
         // Composite controls can create a fresh inner editor on activation.
-        return axNode(axAttr(focus, "AXParent")).map { CFEqual($0, node) } == true
+        guard let parent = axNode(axAttr(focus, "AXParent")), CFEqual(parent, node),
+              let children = axAttr(node, "AXChildren") as? [AXUIElement],
+              children.count <= 32 else { return false }
+        var unique: AXUIElement?
+        for child in children {
+            guard let role = axAttr(child, "AXRole") as? String else { return false }
+            if axEditorRoles.contains(role) {
+                guard unique == nil else { return false }
+                unique = child
+            }
+        }
+        return unique.map { CFEqual($0, focus) } == true
     }
 }
 private var boundEditor: EditorBinding?
+private var candidateEditor: EditorBinding?
 
 // A protected window cannot receive input. For an already selected, unique
 // menu item, only admit an explicit new-document command. No coordinates,
@@ -165,7 +177,7 @@ private func inspect(_ op: String, _ target: String, _ scope: String) -> Record 
                         axAttr($0, "AXRole") as? String == "AXTextArea"
                     }) : nil
                 let binding = EditorBinding(window: window, node: node, editor: child)
-                boundEditor = binding
+                candidateEditor = binding
                 response["binding"] = binding.token
             }
             return response
@@ -176,7 +188,11 @@ private func inspect(_ op: String, _ target: String, _ scope: String) -> Record 
     var result: Record = ["status": "ok", "bundle": id, "window": window != nil, "protected": old,
                           "focus": focused.flatMap { axAttr($0, "AXRole") as? String } ?? "",
                           "secure": focused.flatMap { axAttr($0, "AXSubrole") as? String } == "AXSecureTextField"]
-    if let binding = boundEditor {
+    if op == "state", let candidate = candidateEditor, candidate.token == target {
+        boundEditor = candidate
+        candidateEditor = nil
+    }
+    if op == "state", let binding = boundEditor, binding.token == target {
         result["binding"] = binding.token
         result["sameWindow"] = window.map { CFEqual(binding.window, $0) } ?? false
         result["sameEditor"] = focused.map { binding.matches($0) } ?? false

@@ -305,8 +305,9 @@ final class Hands {
         for line in t.split(separator: "\n", omittingEmptySubsequences: false).enumerated() {
             guard inputCurrent else { rejected = true; return }
             if line.offset > 0 { tap(CGKeyCode(kVK_Return), []) }
-            if target != nil {
-                // Some AppKit text services discard multi-character input
+            if target != nil || pointerOnly {
+                // Local clients share the same composed-character path.
+                // Some AppKit text services discard or repeat multi-character input
                 // on a single virtual key. Keep a composed character intact
                 // on both halves of the same keypress.
                 for c in line.element {

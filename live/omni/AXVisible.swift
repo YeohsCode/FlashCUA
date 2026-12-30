@@ -51,13 +51,12 @@ private func walkAXControls(_ app: AXUIElement, hints: Bool, menusOnly: Bool,
                       children.count <= 32, queue.count + children.count <= limit else { return false }
                 var editors: [AXUIElement] = []
                 for child in children {
-                    switch axAttr(child, "AXRole") as? String {
-                    case "AXButton", "AXMenuButton": queue.append(child)
-                    case "AXTextArea": editors.append(child)
-                    default: break
-                    }
+                    guard let childRole = axAttr(child, "AXRole") as? String else { return false }
+                    if childRole == "AXButton" || childRole == "AXMenuButton" { queue.append(child) }
+                    if axEditorRoles.contains(childRole) { editors.append(child) }
                 }
-                guard editors.count == 1, axAttr(editors[0], "AXSubrole") as? String != "AXSecureTextField",
+                guard editors.count == 1, axAttr(editors[0], "AXRole") as? String == "AXTextArea",
+                      axAttr(editors[0], "AXSubrole") as? String != "AXSecureTextField",
                       axAttr(item, "AXEnabled") as? Bool == true else { continue }
             }
             if axAttr(item, "AXSubrole") as? String == "AXSecureTextField" { continue }
