@@ -39,6 +39,18 @@ precondition(!DesktopGuard.permits("com.apple.dock", owner: "Dock", keyboard: tr
 precondition(DesktopGuard.permits("com.apple.dock", owner: "Dock", keyboard: false, allow: whitelist))
 print("Passed explicit desktop/window scope, permission veto and local CLI checks")
 
+precondition(DesktopGuard.appMenuRole("AXMenuBarItem", pid: 10, front: 10, index: 2))
+precondition(!DesktopGuard.appMenuRole("AXMenuBarItem", pid: 10, front: 10, index: 0))
+precondition(!DesktopGuard.appMenuRole("AXMenuBarItem", pid: 10, front: 11, index: 2))
+precondition(!DesktopGuard.appMenuRole("AXButton", pid: 10, front: 10, index: 2))
+precondition(!DesktopGuard.appMenuRole("AXMenuItem", pid: 10, front: 10, index: 2))
+
+let overlayScreen = CGRect(x: 0, y: 0, width: 1920, height: 1080)
+let dockLevel = Int(CGWindowLevelForKey(.dockWindow))
+precondition(DesktopGuard.dockOverlay(overlayScreen, screen: overlayScreen, layer: dockLevel, hit: 10, front: 10))
+precondition(!DesktopGuard.dockOverlay(overlayScreen, screen: overlayScreen, layer: dockLevel, hit: 11, front: 10))
+precondition(!DesktopGuard.dockOverlay(overlayScreen, screen: overlayScreen, layer: 0, hit: 10, front: 10))
+precondition(!DesktopGuard.dockOverlay(overlayScreen.insetBy(dx: 2, dy: 1), screen: overlayScreen, layer: dockLevel, hit: 10, front: 10))
 let initialPID: pid_t = getpid() + 1
 var focus = DesktopFocus()
 precondition(focus.accepts(initialPID, bundle: "another", allowed: whitelist))

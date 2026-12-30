@@ -31,6 +31,23 @@ class Zoom(unittest.TestCase):
                     result = vote(head, None, np.ones(2048), win)
                     self.assertEqual(result.point, (x, y))
 
+    def test_ax_geometry_and_default_named_actions(self):
+        from omni.accessibility import project
+        record = dict(display=[2048., 1152.], box=[1024., 432., 90., 22.], bundle="test.editor", role="AXButton")
+        hit = project(record, (1280, 736))
+        self.assertEqual(hit.box, (640, 276, 56, 14))
+        with self.assertRaises(ValueError):
+            project(dict(record, box=[2048., 500., 90., 22.]), (1280, 736))
+        with self.assertRaises(ValueError):
+            project(dict(record, box=[float("nan"), 40., 90., 22.]), (1280, 736))
+        for execute in (True, False):
+            for zoom in (True, False):
+                system, tools = gui.prompt(execute, False, size=(1280,736), pointer=zoom, zoom=zoom)
+                _, tools = gui.with_accessibility(system, tools, execute)
+                names = [t["function"]["name"] for t in tools]
+                self.assertEqual(names.count("propose_target"), 1)
+                self.assertEqual(names.count("find_app"), int(execute))
+
     def test_no_text_only_fallback(self):
         p = Pyramid.__new__(Pyramid)
         p.size = (1280, 736)
@@ -115,6 +132,119 @@ class ZoomSession(unittest.IsolatedAsyncioTestCase):
             expected = gui.parse({"name":"click","arguments":{"x":640,"y":420}},
                                  size=(1280,736), legacy_wire=legacy)
             self.assertIn(expected.program, self.commands()[0])
+
+    async def test_dock_ax_hit_is_a_single_click_and_never_a_text_grant(self):
+        from omni.accessibility import Hit
+        self.setup_session()
+        self.s.ax = MagicMock()
+        self.s.ax.locate.return_value = Hit("test.editor", "AXDockItem", (640, 710, 40, 38))
+        self.ev["call"] = dict(name="find_app", arguments={"name": "Editor"})
+        result = await self.s._label_result(self.ev)
+        self.s._handle(self.ev, result)
+        self.assertEqual(len(self.commands()), 1)
+        self.assertIn(b"click!640,710", self.commands()[0])
+        self.assertEqual(self.s.ax_pending, "test.editor")
+        self.s.delivery.done = 102.
+        self.s.latest.n, self.s.latest.t, self.s.latest.acted = 1, 103., 1
+        self.s._check_delivery()
+        self.s.ax.read.return_value = dict(status="ok", window=True, protected=False, focus="AXButton")
+        await self.s._ax_feedback(Source.capture(self.s.latest, self.s.intent))
+        self.assertIsNotNone(self.s.ax_pending)  # Unchanged video cannot prove activation.
+        self.s.latest.raw = bytes([255])*len(self.s.latest.raw)
+        self.s.ax.read.return_value = dict(status="outside_scope")
+        await self.s._ax_feedback(Source.capture(self.s.latest, self.s.intent))
+        self.assertIsNotNone(self.s.ax_pending)
+        self.s.ax.read.return_value = dict(status="ok", window=True, protected=False, focus="AXButton")
+        await self.s._ax_feedback(Source.capture(self.s.latest, self.s.intent))
+        self.assertIsNone(self.s.ax_pending)
+        self.assertEqual(self.s.ax_launch, self.s.n)
+        self.assertEqual(len(self.commands()), 1)
+
+    async def test_hidden_control_requires_a_new_visible_item_and_same_intent(self):
+        from omni.accessibility import Hit
+        for scenario in ("stable", "protected", "no_change", "cancel", "wrong_application"):
+            self.setup_session()
+            self.s.ax = MagicMock()
+            self.s.ax.locate.return_value = Hit("test.editor", "AXMenuBarItem", (110, 12, 36, 20), True)
+            self.s._handle(self.ev, await self.s._label_result(self.ev))
+            self.s.delivery.done = 101.
+            self.s.latest.n, self.s.latest.t, self.s.latest.acted = 1, 102., 1
+            if scenario != "no_change":
+                rgb = self.s.images[0].copy()
+                rgb[24:200, 80:290] = 255
+                self.s.latest.raw = rgb.tobytes()
+            self.s._check_delivery()
+            new = Source.capture(self.s.latest, self.s.intent)
+            bundle = "another" if scenario == "wrong_application" else "test.editor"
+            self.s.ax.locate.return_value = Hit(bundle, "AXMenuItem", (156, 52, 140, 20))
+            if scenario == "protected":
+                self.s.ax.locate.side_effect = ValueError("ax_protected")
+            if scenario == "cancel":
+                self.s._say(now(), 200., "changed")
+            await self.s._ax_feedback(new)
+            self.assertEqual(len(self.commands()), 2 if scenario == "stable" else 1)
+            if scenario == "stable":
+                self.assertIn(b"click!156,52", self.commands()[1])
+
+    async def test_ax_text_requires_the_clicked_field_not_an_unrelated_editor(self):
+        for case in ("matching", "wrong_field", "wrong_app", "old", "password"):
+            self.setup_session()
+            self.s.ax = MagicMock()
+            self.s.proof = SimpleNamespace(field=(120, 84, 88, 26), bundle="test.editor", menu="")
+            self.s.ax.read.return_value = dict(status="ok", window=True, protected=case=="old",
+                  secure=case=="password", focus="AXTextArea", display=[1280, 736],
+                  bundle="test.editor" if case!="wrong_app" else "other",
+                  focusBox=[120, 84 if case!="wrong_field" else 404, 88, 26])
+            self.ev["call"] = dict(name="type_text", arguments={"text": "content"})
+            result = await self.s._label_result(self.ev)
+            if case == "matching":
+                self.assertIsNone(result)
+            else:
+                self.assertEqual(result[0], "ax_not_editable")
+            self.assertFalse(self.commands())
+
+    async def test_standard_read_only_ax_proposal_has_no_marker_id(self):
+        from omni.accessibility import Hit
+        self.setup_session()
+        self.s.pointer = None
+        self.s.zoom = False
+        self.s.o["execute"] = False
+        self.s.ax = MagicMock()
+        self.s.ax.locate.return_value = Hit("test.editor", "AXButton", (123, 140, 40, 20))
+        self.s._handle(self.ev, await self.s._label_result(self.ev))
+        self.assertEqual(self.s.events[-1]["content"]["status"], "observation_only")
+        self.assertFalse(self.commands())
+
+    async def test_default_pixel_estimate_is_subordinate_to_verified_element(self):
+        from omni.accessibility import Hit
+        for mode in ("ax", "absent", "obscured"):
+            self.setup_session()
+            self.s.pointer = None
+            self.s.zoom = False
+            self.s.ax = MagicMock(protected=False)
+            self.s.ax.locate.return_value = Hit("example", "AXButton", (98, 105, 18, 20)) if mode=="ax" else None
+            if mode=="obscured":
+                self.s.ax.locate.side_effect = ValueError("ax_obscured")
+            self.ev["call"] = dict(name="click", arguments={"x":345, "y":102, "target":"Test"})
+            self.s._handle(self.ev, await self.s._label_result(self.ev))
+            self.s.ax.locate.assert_called_once_with("control", "Test", (1280,736))
+            if mode=="obscured":
+                self.assertFalse(self.commands())
+            else:
+                self.assertIn(b"click!98,105" if mode=="ax" else b"click!345,102", self.commands()[0])
+
+    async def test_no_blind_typing_or_raw_click_in_protected_standard_mode(self):
+        self.setup_session()
+        self.s.pointer = None
+        self.s.zoom = False
+        self.s.ax = MagicMock(protected=True)
+        self.ev["call"] = dict(name="type_text", arguments={"text": "body"})
+        self.s._handle(self.ev, await self.s._label_result(self.ev))
+        self.assertEqual(self.s.events[-1]["content"]["status"], "ax_not_editable")
+        self.s.calls["b"] = self.s.units[0]
+        self.s._handle(dict(self.ev, tool_call_id="b", call=dict(name="click", arguments={"x": 123, "y": 120})))
+        self.assertEqual(self.s.events[-1]["content"]["status"], "named_control_required")
+        self.assertFalse(self.commands())
 
     async def test_missing_document_control_is_not_an_application(self):
         self.setup_session()

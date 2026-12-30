@@ -224,7 +224,61 @@ enum DesktopGuard {
         return permits(app.bundleIdentifier, owner: app.localizedName ?? "", keyboard: true, allow: allow)
     }
 
+    // WindowServer owns the main menu bar surface. Only the front app's
+    // enabled menu items may stand in for it, never status extras or Apple.
+    static func appMenuRole(_ role: String?, pid: pid_t, front: pid_t, index: Int) -> Bool {
+        role == "AXMenuBarItem" && pid > 1 && pid == front && index > 0
+    }
+
+    private static func menuOwner(at p: CGPoint, allow: Set<String>) -> String? {
+        guard let app = NSWorkspace.shared.frontmostApplication, !app.isTerminated,
+              let bundle = app.bundleIdentifier, allow.contains(bundle.lowercased()),
+              app.activationPolicy == .regular else { return nil }
+        let sys = AXUIElementCreateSystemWide()
+        AXUIElementSetMessagingTimeout(sys, 0.12)
+        var node: AXUIElement?, pid = pid_t(0)
+        guard AXUIElementCopyElementAtPosition(sys, Float(p.x), Float(p.y), &node) == .success, let node,
+              AXUIElementGetPid(node, &pid) == .success, pid == app.processIdentifier else { return nil }
+        func get(_ element: AXUIElement, _ name: String) -> CFTypeRef? {
+            var value: CFTypeRef?
+            return AXUIElementCopyAttributeValue(element, name as CFString, &value) == .success ? value : nil
+        }
+        let target = AXUIElementCreateApplication(pid)
+        AXUIElementSetMessagingTimeout(target, 0.12)
+        guard let bar = get(target, "AXMenuBar"), CFGetTypeID(bar) == AXUIElementGetTypeID(),
+              let items = get(bar as! AXUIElement, "AXChildren") as? [AXUIElement],
+              let i = items.firstIndex(where: { CFEqual($0, node) }),
+              get(node, "AXEnabled") as? Bool == true,
+              let front = NSWorkspace.shared.frontmostApplication,
+              appMenuRole(get(node, "AXRole") as? String, pid: pid, front: front.processIdentifier, index: i)
+        else { return nil }
+        return bundle
+    }
+
+    // A full-screen Dock layer can sit above a document in the window list
+    // even when hit testing at the point returns a real control in that app.
+    // Never approve the click based solely on that fact. The next surface
+    // must independently pass the original document/owner checks.
+    static func dockOverlay(_ bounds: CGRect, screen: CGRect, layer: Int, hit: pid_t, front: pid_t) -> Bool {
+        bounds == screen && layer == Int(CGWindowLevelForKey(.dockWindow)) && hit > 1 && hit == front
+    }
+
+    private static func underlyingApp(_ p: CGPoint, bounds: CGRect, layer: Int, allow: Set<String>) -> pid_t? {
+        guard let app = NSWorkspace.shared.frontmostApplication, app.activationPolicy == .regular,
+              let bundle = app.bundleIdentifier?.lowercased(), allow.contains(bundle),
+              bundle != "com.apple.dock" else { return nil }
+        let sys = AXUIElementCreateSystemWide()
+        AXUIElementSetMessagingTimeout(sys, 0.12)
+        var hit: AXUIElement?, pid = pid_t(0)
+        guard AXUIElementCopyElementAtPosition(sys, Float(p.x), Float(p.y), &hit) == .success, let hit,
+              AXUIElementGetPid(hit, &pid) == .success,
+              dockOverlay(bounds, screen: CGDisplayBounds(CGMainDisplayID()), layer: layer,
+                          hit: pid, front: app.processIdentifier) else { return nil }
+        return pid
+    }
+
     static func permits(point: CGPoint, allow: Set<String>?, protected: Set<CGWindowID>) -> Bool {
+        var requiredOwner: pid_t?
         guard let entries = CGWindowListCopyWindowInfo(.optionOnScreenOnly, kCGNullWindowID) as? [[String: Any]] else { return false }
         for info in entries {
             guard let bounds = info[kCGWindowBounds as String] as? NSDictionary,
@@ -238,7 +292,21 @@ enum DesktopGuard {
             }
             guard let id = info[kCGWindowNumber as String] as? CGWindowID, !protected.contains(id) else { return deniedInput("protected_window") }
             let owner = info[kCGWindowOwnerName as String] as? String ?? ""
-            let bundle = NSRunningApplication(processIdentifier: pid)?.bundleIdentifier
+            if let requiredOwner {
+                guard pid == requiredOwner, NSWorkspace.shared.frontmostApplication?.processIdentifier == pid,
+                      info[kCGWindowLayer as String] as? Int == 0 else { return deniedInput("overlay_owner_mismatch") }
+            }
+            var bundle = NSRunningApplication(processIdentifier: pid)?.bundleIdentifier
+            if let allow, bundle?.lowercased() == "com.apple.dock",
+               let layer = info[kCGWindowLayer as String] as? Int,
+               let verified = underlyingApp(point, bounds: frame, layer: layer, allow: allow) {
+                requiredOwner = verified
+                continue
+            }
+            if let allow, bundle == nil, owner == "Window Server",
+               info[kCGWindowLayer as String] as? Int == Int(CGWindowLevelForKey(.mainMenuWindow)) {
+                bundle = menuOwner(at: point, allow: allow)
+            }
             if let allow, bundle?.lowercased() == "com.apple.dock",
                !DesktopFocus.launcherNeeded(allow, front: NSWorkspace.shared.frontmostApplication?.bundleIdentifier) {
                 return deniedInput("launcher_after_activation")

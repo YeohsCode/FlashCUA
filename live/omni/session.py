@@ -21,6 +21,9 @@ class Delivery:
     sent: float
     done: float | None = None
     error: bool = False
+    bundle: str = ""
+    menu: str = ""
+    field: tuple | None = None
 
 
 class StopRun(RuntimeError):
@@ -43,6 +46,7 @@ class Duplex(FrameReceiver):
         self.have, self.resyncs, self.view = wire.NONE, 0, 0
         self.frame_size = None
         self.legacy_wire = False
+        self.ax = getattr(engine, "desktop_ax", None)
         self.pointer = None
         self.zoom = bool(options.get("pointer_zoom"))
         self.icon_request = self.hover = None
@@ -66,6 +70,8 @@ class Duplex(FrameReceiver):
         self._reset_stream()
 
     def _reset_stream(self):
+        self.ax_pending = None
+        self.ax_checked = self.ax_launch = -1
         self.icon_attempts = 0
         self.hovered.clear()
         self.icon_request = self.hover = self.last_preview = None
@@ -122,6 +128,8 @@ class Duplex(FrameReceiver):
             self._check_delivery()
 
     def _cancel(self):
+        self.ax_pending = None
+        self.ax_checked = self.ax_launch = -1
         self.icon_request = self.hover = None
         self.icon_attempts = 0
         self.hovered.clear()
@@ -209,6 +217,7 @@ class Duplex(FrameReceiver):
         if not pending or pending.done is None:
             return
         if pending.error:
+            self.ax_pending = None
             self.proof = None
             self._answer(pending.call, "rejected")
         elif (self.lost or frame is None or frame.acted < pending.number or
@@ -220,7 +229,8 @@ class Duplex(FrameReceiver):
             self.repeat.observe(pending.action.program, changed)
             self.proof = pending
             status = "inspect_tooltip" if self.hover and pending.action.kind == "move" else "delivered"
-            self._answer(pending.call, status, screen_changed=changed, needs_visual_check=True)
+            if not pending.menu:
+                self._answer(pending.call, status, screen_changed=changed, needs_visual_check=True)
             self.log.append(dict(executed=pending.number, frame=frame.n, changed=int(changed),
                                  confirm_ms=frame.t-pending.done, age_ms=pending.done-pending.source.captured))
         self.delivery = None
@@ -271,7 +281,44 @@ class Duplex(FrameReceiver):
         if (self.hover and not other and (self.delivery or not self.proof or original.marks or
                 original.acted != self.n or source.acted != self.n)):
             return self._reject(call_id, "wait_for_post_hover_frame")
-        if self.zoom and self.o["execute"] and type(call) is dict and call.get("name") == "find_app":
+        ax_hit = None
+        if self.ax and type(call) is dict and call.get("name") in ("click", "propose"):
+            if not label_result:
+                return self._reject(call_id, "named_control_required")
+            if label_result[0] == "visual_point":
+                call = {"name": call["name"], "arguments": label_result[1]}
+        if self.proof and getattr(self.proof, "menu", ""):
+            if (type(call) is dict and call.get("name") == "finish" and
+                    type(call.get("arguments")) is dict and call["arguments"].get("status") == "stopped"):
+                self._cancel()
+                return self._answer(call_id, "stopped")
+            return self._reject(call_id, "wait_for_menu")
+        if self.ax and self.ax_pending and (type(call) is not dict or call.get("name") not in ("finish", "voice_intent")):
+            return self._reject(call_id, "wait_for_application")
+        if self.ax and label_result and label_result[0].startswith("ax_"):
+            if label_result[0] != "ax_hit":
+                self.icon_attempts += 1
+                if self.icon_attempts >= 8:
+                    raise StopRun("target_not_found")
+                if label_result[0] in ("ax_already_front", "ax_protected", "ax_unverified") and label_result[1]:
+                    self.log.append(dict(rejected=1, at=now()))
+                    print(f"o5 rejected={label_result[0]} choices={len(label_result[1])}", flush=True)
+                    return self._answer(call_id, label_result[0], visible=label_result[1], next_tool="propose_target",
+                                        instruction="target 请逐字复制一个允许的控件名称，不能译写。系统可展开所属菜单。")
+                return self._reject(call_id, label_result[0])
+            if (self.lost or self.delivery or original.acted != self.n or source.acted != self.n or
+                    now()-original.received > 6000 or now()-self.latest.at > 1200 or
+                    original.change(source) > .03 or source.change(Source.capture(self.latest, self.intent)) > .03):
+                return self._reject(call_id, "screen_changed_recheck")
+            from .screen_text import fixed_point
+            ax_hit = label_result[1]
+            try:
+                xy = fixed_point(ax_hit.box, self.images.get(original.frame), self.images.get(source.frame),
+                                 pixels(self.latest))
+            except ValueError:
+                return self._reject(call_id, "stale_ax_target")
+            selected = {"name": "click" if self.o["execute"] else "propose", "arguments": xy}
+        elif self.zoom and self.o["execute"] and type(call) is dict and call.get("name") == "find_app":
             if not self.enabled or self.await_voice or self.delivery:
                 return self._reject(call_id, "not_authorized")
             args = call.get("arguments")
@@ -320,7 +367,7 @@ class Duplex(FrameReceiver):
                     return self._reject(call_id, "already_inspected_choose_another_icon")
             except ValueError:
                 return self._reject(call_id, "stale_icon")
-        elif self.pointer is not None and not other:
+        elif not ax_hit and self.pointer is not None and not other:
             # Bind to the unit where the tool began. New video or a correction
             # must never move the query onto an unrelated feature grid.
             latest = Source.capture(self.latest, self.intent)
@@ -390,7 +437,9 @@ class Duplex(FrameReceiver):
         if action.kind == "propose" and not self.o["execute"]:
             self.log.append(dict(proposal=1, at=now(), frame=source.frame))
             message = action.message
-            if is_label:
+            if ax_hit:
+                message = f"{ax_hit.role} → {action.message}"
+            elif is_label:
                 message = "label → " + action.message
             elif selected and self.pointer is None:
                 message = f"#{call['arguments']['id']} → {action.message}"
@@ -414,8 +463,8 @@ class Duplex(FrameReceiver):
         if action.kind == "finish":
             if action.status == "done":
                 last = self.proof
-                if (not self.enabled or not last or self.lost or last.number != self.n or
-                        (self.zoom and (last.action.kind == "move" or self.icon_request)) or
+                if (not self.enabled or not last or self.lost or last.number != self.n or self.ax_launch == self.n or
+                        ((self.zoom or self.ax) and (last.action.kind == "move" or self.icon_request)) or
                         last.source.intent != self.intent or original.acted != self.n or
                         original.captured < last.done or source.acted != self.n or
                         source.captured < last.done or source.change(last.source) <= .0002):
@@ -426,6 +475,10 @@ class Duplex(FrameReceiver):
             self._send(omni_at=self.intent, outcome=action.status, summary=action.message)
             self._answer(call_id, "noted")
             return
+        if (self.ax and self.ax.protected is True and not selected and action.kind not in ("type", "finish", "voice_intent")):
+            return self._reject(call_id, "named_control_required")
+        if action.kind == "type" and self.ax_launch == self.n:
+            return self._reject(call_id, "select_editable_field_first")
         if self.zoom and action.kind == "type" and (self.icon_request or not self.proof or self.proof.source.intent != self.intent
                                                     or self.proof.action.kind == "move"):
             return self._reject(call_id, "select_editable_field_first")
@@ -452,15 +505,37 @@ class Duplex(FrameReceiver):
                 self.last_preview = None
                 self.hover = (self.icon_request, point)
             self.icon_request = None
+        name = call["arguments"].get("target", call["arguments"].get("name", "")) if ax_hit else ""
+        if ax_hit:
+            role = "展开菜单" if ax_hit.parent else ax_hit.role
+            self._send(omni_at=self.intent, spoken=f" 〔{role} · {name[:36]}〕")
+        self._dispatch(call_id, source, action, ax_hit, name if ax_hit and ax_hit.parent else "",
+                       bool(selected), is_label, hover, tooltip_click)
+        if self.ax and not ax_hit and not tooltip_click and action.kind in ("click", "double"):
+            at = (selected or call)["arguments"]
+            self.delivery.field = (at["x"], at["y"], 1, 1)
+
+    def _dispatch(self, call_id, source, action, ax_hit=None, menu="", selected=True,
+                  is_label=False, hover=False, tooltip_click=False):
         self.n += 1
         print(f"o5 command={self.n} unit={self.next_unit-1} frame={source.frame} "
               f"type={action.kind} age_ms={now()-source.received:.0f}", flush=True)
+        prior = self.proof
         self.proof = None
-        self.delivery = Delivery(call_id, self.n, source, action, now())
+        self.delivery = Delivery(call_id, self.n, source, action, now(), bundle=ax_hit.bundle if ax_hit else "", menu=menu)
+        if self.ax and prior and action.kind == "type":
+            self.delivery.bundle, self.delivery.field = prior.bundle, prior.field
+        if ax_hit:
+            self.icon_attempts = 0
+            if ax_hit.role in ("AXLayoutItem", "AXTextArea", "AXTextField"):
+                self.delivery.field = ax_hit.box
+            if ax_hit.role == "AXDockItem":
+                self.ax_pending = ax_hit.bundle
+                self.ax_launch = self.n
         self.log.append(dict(n=self.n, frame=source.frame, t_cap=source.captured,
                              first=now(), intention=self.intent,
-                             marked=int(bool(selected) and not is_label and not self.zoom),
-                             refined=int(bool(selected) and self.zoom and not hover and not tooltip_click),
+                             ax=int(bool(ax_hit)), marked=int(bool(selected) and not ax_hit and not is_label and not self.zoom),
+                             refined=int(bool(selected) and self.zoom and not ax_hit and not hover and not tooltip_click),
                              tip_click=int(tooltip_click), labelled=int(is_label),
                              text_action=int(action.kind == "type"),
                              pointer_action=int(action.kind != "type")))
@@ -539,11 +614,174 @@ class Duplex(FrameReceiver):
                 self.log.append(dict(unit=unit, at=now(), sequence=self.sequence,
                                      audio_ms=len(pcm)*500/protocol.OUTPUT_RATE))
 
+    async def _ax_result(self, ev):
+        call = ev["call"]
+        name = call.get("name")
+        visual = name == ("click" if self.o["execute"] else "propose") and not self.zoom
+        if (not visual and name not in ("find_app", "propose_target", "type_text") or self.hover or self.icon_request
+                or (not visual and name != "propose_target" and not self.o["execute"])):
+            return None
+        key = ev.get("tool_call_id")
+        original = self.calls.get(key)
+        if (not original or self.terminal or self.lost or self.delivery or
+                (self.proof and self.proof.menu) or original.intent != self.intent or
+                original.marks or key in self.finished or self.ax_pending or
+                (self.o["execute"] and (not self.enabled or self.await_voice))):
+            return "ax_not_ready", None
+        if name == "type_text":
+            if not self.proof or not self.proof.field:
+                return "ax_not_editable", None
+            proof = self.proof
+            state = await asyncio.to_thread(self.ax.read, "state")
+            if (state["status"] != "ok" or not state["window"] or state["protected"] or state["secure"]
+                    or state["focus"] not in ("AXTextField", "AXTextArea", "AXComboBox", "AXTextView")):
+                return "ax_not_editable", None
+            if (self.proof is not proof or (proof.bundle and proof.bundle != state["bundle"])
+                    or "focusBox" not in state):
+                return "ax_not_editable", None
+            from .accessibility import project
+            try:
+                focused = project(dict(state, box=state["focusBox"], role=state["focus"]), original.size)
+            except ValueError:
+                return "ax_not_editable", None
+            x, y = proof.field[:2]
+            u, v, w, h = focused.box
+            if abs(x-u) > w/2 or abs(y-v) > h/2:
+                return "ax_not_editable", None
+            return None
+        field = "name" if name == "find_app" else "target"
+        args = call.get("arguments")
+        fields = {field, "x", "y"} if visual else {field}
+        if (set(call) != {"name", "arguments"} or type(args) is not dict or set(args) != fields or
+                type(args[field]) is not str or not args[field].strip() or
+                not args[field].isprintable() or len(args[field]) > 96):
+            return "ax_invalid_query", None
+        op = "dock" if name == "find_app" else "control"
+        start = now()
+        try:
+            hit = await asyncio.to_thread(self.ax.locate, op, args[field].strip(), original.size)
+        except ValueError as error:
+            status = str(error)
+            reason = status if status in ("ax_unverified", "ax_ambiguous", "ax_already_front",
+                    "ax_outside_scope", "ax_protected", "ax_obscured", "ax_outside_display") else "ax_error"
+            if reason in ("ax_protected", "ax_unverified", "ax_already_front"):
+                info = await asyncio.to_thread(self.ax.read, "names")
+                if original.intent == self.intent and info["status"] == "ok":
+                    if self.last_preview != args[field]:
+                        self.last_preview = args[field]
+                        self._send(omni_at=self.intent, spoken=f" 〔未执行 · {args[field][:28]}〕")
+                    return reason, info.get("permitted") or info["names"]
+            return reason, None
+        print(f"o5 ax={op} matched={int(hit is not None)} ms={now()-start:.0f}", flush=True)
+        if hit is None:
+            # Use the existing visual pipeline only for an absent AX match.
+            if visual and not self.ax.protected:
+                return "visual_point", dict(x=args["x"], y=args["y"])
+            return None if self.zoom else ("ax_missing", None)
+        if hit.parent and not self.o["execute"]:
+            return "ax_not_visible", None
+        return "ax_hit", hit
+
+    async def _opened_menu(self, proof, origin):
+        """Complete the *same* named call only on a verified, newly opened menu."""
+        from .screen_text import fixed_point
+        if (not self.enabled or self.await_voice or self.lost or self.closed or self.terminal or
+                self.intent != proof.source.intent or origin.captured < proof.done):
+            return
+        try:
+            hit = await asyncio.to_thread(self.ax.locate, "control", proof.menu, origin.size)
+        except ValueError:
+            hit = None
+        if (self.proof is not proof or self.intent != proof.source.intent or self.n != proof.number
+                or self.await_voice or self.delivery or self.terminal or not self.enabled or self.closed or self.lost):
+            return
+        if now()-proof.sent > 4000:
+            raise StopRun("menu_not_confirmed")
+        latest = self.latest
+        if (not hit or hit.role != "AXMenuItem" or hit.parent or hit.bundle != proof.bundle
+                or not proof.source.changed_near(origin, *hit.box[:2]) or latest is None
+                or latest.acted != proof.number or now()-latest.at > 1200 or now()-origin.received > 1500):
+            return
+        start = origin.thumbnail
+        current = Source.capture(latest, self.intent)
+        if (origin.change(current) > .03 or origin.changed_near(current, *hit.box[:2])):
+            return
+        x, y, w, h = hit.box
+        try:
+            fixed_point((x//4, y//4, max(1, w//4), max(1, h//4)), start, start, current.thumbnail)
+        except ValueError:
+            return
+        click = gui.parse(dict(name="click", arguments=dict(x=x, y=y)), size=origin.size, legacy_wire=self.legacy_wire)
+        if self.repeat.blocked(click.program) or now()-proof.sent > 4000:
+            raise StopRun("menu_not_confirmed")
+        self._send(omni_at=self.intent, spoken=f" 〔AXMenuItem · {proof.menu[:36]}〕")
+        self._dispatch(proof.call, origin, click, hit)
+
+    async def _ax_feedback(self, origin):
+        proof = self.proof
+        observe = not self.o["execute"]
+        if (self.ax and not proof and (self.enabled or observe) and not self.delivery and self.ax_checked < 0
+                and self.intent and not self.terminal and self.n == 0):
+            state = await asyncio.to_thread(self.ax.read, "names")
+            if origin.intent != self.intent or not (self.enabled or observe) or self.closed or self.terminal or self.delivery:
+                return
+            self.ax_checked = 0
+            if state["status"] == "ok":
+                note = "界面反馈，当前可见控件名称：" + json.dumps(state["names"], ensure_ascii=False)
+                if state["protected"]:
+                    note += "。原有文档受保护。当前可通过 propose_target 选择的应用命令（会自动展开菜单）：" + json.dumps(
+                        state.get("permitted", []), ensure_ascii=False)
+                self.events.append(protocol.standalone(f"live-ax-{self.intent:.6f}-start", note))
+            return
+        if (not self.ax or not proof or proof.number != origin.acted or proof.number != self.n or
+                proof.source.intent != self.intent or self.delivery or proof.action.kind == "move" or
+                self.ax_checked == proof.number or self.terminal or not self.enabled):
+            return
+        if proof.menu:
+            return await self._opened_menu(proof, origin)
+        pending = self.ax_pending
+        state = await asyncio.to_thread(self.ax.read, "names", "",
+                                        pending or proof.bundle)
+        if (self.proof is not proof or self.n != proof.number or origin.intent != self.intent or
+                self.lost or self.terminal or self.closed or not self.enabled):
+            return
+        changed = proof.source.change(origin) > .0002
+        if pending and (state["status"] != "ok" or not changed):
+            if now()-proof.sent > 5000:
+                raise StopRun("application_not_confirmed")
+            return
+        self.ax_checked = proof.number
+        if state["status"] != "ok":
+            return
+        protected = state["protected"]
+        print(f"o5 ax_effect={proof.number} activated={int(bool(pending))} "
+              f"changed={int(changed)} window={int(state['window'])} protected={int(protected)}", flush=True)
+        if pending:
+            self.ax_pending = None
+            self._send(omni_at=self.intent, spoken=" 〔已核实应用前台〕")
+        if protected:
+            self._send(omni_at=self.intent, spoken=" 〔原有窗口已保护〕")
+            # Only a verified app menu outside the existing window can be used.
+        info = dict(foreground_confirmed=bool(pending), protected=protected, window=state["window"], focus=state["focus"],
+                    screen_changed=changed, controls=state.get("names", []))
+        names = state.get("names", [])
+        print(f"o5 ax_visible={len(names)}", flush=True)
+        note = "界面反馈，请结合新画面核对结果。"
+        if protected:
+            note += "原有窗口受保护。可用 propose_target 请求应用命令：" + json.dumps(
+                state.get("permitted", []), ensure_ascii=False)
+        self.events.append(protocol.standalone(f"live-ax-{self.intent:.6f}-{proof.number}",
+                            note + json.dumps(info, ensure_ascii=False)))
+
     async def _label_result(self, ev):
         """Inspect only the source pixels of a complete, authorized label call."""
         call = ev.get("call")
         if (ev.get("type") != "response.tool_call.done" or ev.get("error") or type(call) is not dict):
             return None
+        if self.ax:
+            result = await self._ax_result(ev)
+            if result is not None:
+                return result
         if self.zoom:
             if call.get("name") != "propose_target":
                 return None
@@ -697,6 +935,7 @@ class Duplex(FrameReceiver):
                 return
             name = str(self.counter)
             if origin.intent == self.intent:
+                await self._ax_feedback(origin)
                 await self._view_feedback(origin, frame)
                 if self.restart or self.closed:
                     return
@@ -706,7 +945,7 @@ class Duplex(FrameReceiver):
                         break
             if self.restart or self.closed:
                 return
-            if self.o.get("screen_text") or self.zoom:
+            if self.o.get("screen_text") or self.zoom or self.ax:
                 # Four recent source units. Keep no pixels on disk.
                 self.images[origin.frame] = pixels(frame)
                 if len(self.images) > 4:

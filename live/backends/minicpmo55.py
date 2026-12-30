@@ -32,6 +32,13 @@ async def client(argv):
         head = Pointer(config["pointer_head"])
     async with engine(pointer=use_pointer, **{k: config[k] for k in ("mode", "high", "low", "slices")}) as runtime:
         runtime.config = config
+        # Live O5 is a local full-desktop client. Explicit benchmark modes
+        # keep their original input contract, including the read-only head.
+        runtime.desktop_ax = None
+        if use_zoom or not any(config.get(k) for k in
+                                ("pointer_head", "marks", "gallery", "screen_text", "point_tools")):
+            from omni.accessibility import local_desktop
+            runtime.desktop_ax = local_desktop()
         if use_zoom:
             from omni.crops import Crops
             from omni.screen_text import load
@@ -54,12 +61,14 @@ def bind(runtime, options, previous=None):
     return Session, RGBFrames(runtime)
 
 
-def payload(config, size):
+def payload(config, size, *, ax=False):
     system, tools = gui.prompt(config["execute"], config["voice"], size=size,
                                pointer=bool(config.get("pointer_head")), zoom=config.get("pointer_zoom", False),
                                point_tools=config.get("point_tools", False),
                                marks=config.get("marks", False), only_marks=config.get("only_marks", False),
                                gallery=config.get("gallery", False), screen_text=config.get("screen_text", False))
+    if ax:
+        system, tools = gui.with_accessibility(system, tools, config["execute"])
     return protocol.init(system, tools, audio=config["voice"], slices=config["slices"], budget=config.get("budget"))
 
 
@@ -83,7 +92,7 @@ class Session(Duplex):
         image = protocol.jpeg(rgb)
         if options.get("pointer_zoom"):
             await asyncio.to_thread(engine.crop_encoder, image, timeout=30)
-        async with asyncio.timeout(75), engine.connect(payload(options, (448, 448))) as ws:
+        async with asyncio.timeout(75), engine.connect(payload(options, (448, 448), ax=getattr(engine, "desktop_ax", None) is not None)) as ws:
             await ws.send_json(protocol.append("warm", protocol.SILENCE, image))
             started = False
             while True:
@@ -100,5 +109,5 @@ class Session(Duplex):
         print("O5 full duplex, local media and tool protocol ready", flush=True)
 
     async def stream(self):
-        async with self.engine.connect(payload(self.o, self.frame_size)) as ws:
+        async with self.engine.connect(payload(self.o, self.frame_size, ax=self.ax is not None)) as ws:
             await self.exchange(ws)
