@@ -18,8 +18,16 @@ async def client(argv):
     if len(argv) != 1:
         raise ValueError("Use live/omni.sh with explicit local settings.")
     config = json.loads(argv[0])
-    async with engine(**{k: config[k] for k in ("mode", "high", "low", "slices")}) as runtime:
+    use_pointer = bool(config.get("pointer_head"))
+    if use_pointer:
+        from omni.pointer import Pointer
+        if config["execute"] or config.get("marks") or config.get("screen_text"):
+            raise ValueError("visual pointer is observation only")
+        head = Pointer(config["pointer_head"])
+    async with engine(pointer=use_pointer, **{k: config[k] for k in ("mode", "high", "low", "slices")}) as runtime:
         runtime.config = config
+        if use_pointer:
+            runtime.pointer_head = head
         print(f"Local O5 started in {runtime.startup_s:.2f} s", flush=True)
         yield runtime
 
@@ -33,6 +41,7 @@ def bind(runtime, options, previous=None):
 
 def payload(config, size):
     system, tools = gui.prompt(config["execute"], config["voice"], size=size,
+                               pointer=bool(config.get("pointer_head")),
                                point_tools=config.get("point_tools", False),
                                marks=config.get("marks", False), only_marks=config.get("only_marks", False),
                                gallery=config.get("gallery", False), screen_text=config.get("screen_text", False))
@@ -64,6 +73,9 @@ class Session(Duplex):
                 event = await ws.receive_json()
                 if event["type"] == "response.unit.started":
                     started = event["input_id"] == "warm" and event["unit_index"] == 0
+                if options.get("pointer_head") and event["type"] == "response.unit.started":
+                    from omni.pointer import overview
+                    overview(event)
                 if event["type"] == "response.unit.committed" and started:
                     break
                 if event["type"] == "session.closed":

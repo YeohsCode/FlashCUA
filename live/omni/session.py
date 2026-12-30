@@ -43,6 +43,11 @@ class Duplex(FrameReceiver):
         self.have, self.resyncs, self.view = wire.NONE, 0, 0
         self.frame_size = None
         self.legacy_wire = False
+        self.pointer = None
+        if options.get("pointer_head"):
+            if options["execute"]:
+                raise ValueError("pointer cannot issue input")
+            self.pointer = engine.pointer_head
         self.audio = AudioWindow()
         self.intent = 0.
         self.enabled = self.await_voice = self.restart = self.terminal = False
@@ -231,6 +236,24 @@ class Duplex(FrameReceiver):
             return self._reject(call_id, gui.parse_failure(ev["error"]))
         call = ev.get("call")
         selected = None
+        if self.pointer is not None:
+            # Bind to the unit where the tool began. New video or a correction
+            # must never move the query onto an unrelated feature grid.
+            latest = Source.capture(self.latest, self.intent)
+            if (self.lost or original.change(source) > .03 or source.change(latest) > .03 or
+                    now()-original.received > 6000 or now()-self.latest.at > 1200):
+                return self._reject(call_id, "screen_changed_recheck")
+            try:
+                from .pointer import target_query
+                query = target_query(ev)
+                x, y = self.pointer.propose(original.overview, query, original.size,
+                                            target=call["arguments"]["target"])
+            except ValueError:
+                self._send(omni_at=self.intent, outcome="blocked", summary="未能可靠定位目标")
+                return self._reject(call_id, "pointer_unavailable")
+            if original.changed_near(source, x, y) or original.changed_near(latest, x, y):
+                return self._reject(call_id, "screen_changed_recheck")
+            selected = {"name": "propose", "arguments": {"x": x, "y": y}}
         is_label = type(call) is dict and call.get("name") in ("click_label","propose_label")
         if is_label:
             if not self.o.get("screen_text") or not label_result:
@@ -264,7 +287,7 @@ class Duplex(FrameReceiver):
             message = action.message
             if is_label:
                 message = "label → " + action.message
-            elif selected:
+            elif selected and self.pointer is None:
                 message = f"#{call['arguments']['id']} → {action.message}"
             self._send(omni_at=self.intent, proposal=message)
             return self._answer(call_id, "observation_only")
@@ -335,6 +358,9 @@ class Duplex(FrameReceiver):
                 self.accepted = self.intent
             if self.accepted != source.intent:
                 source.intent = 0.
+            if self.pointer is not None:
+                from .pointer import overview
+                source.overview = overview(ev)
             self.units[unit] = source
             self.units.pop(unit-32, None)
             self.log.append(dict(unit=unit, frame=source.frame, t_cap=source.captured,

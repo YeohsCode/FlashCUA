@@ -18,11 +18,15 @@ async def serve():
     parser.add_argument("--gallery", action="store_true", help="require single clicks from an enlarged visual gallery")
     parser.add_argument("--only-marks", action="store_true", help="use visual labels for all single clicks")
     parser.add_argument("--marks", action="store_true", help="experimental visual region labels on model input")
+    parser.add_argument("--pointer-head", help="experimental read-only O5 patch pointer (.npz)")
     parser.add_argument("--point-tools", action="store_true", help="use one strict (x,y) field per location")
     parser.add_argument("--window-mode", choices=["capacity", "kv_surgery"], default="kv_surgery")
     parser.add_argument("--high", type=int, default=0)
     parser.add_argument("--low", type=int, default=0)
     args = parser.parse_args()
+    if args.pointer_head and (args.allow_input or args.slices != 1 or args.marks or args.only_marks or
+                              args.gallery or args.screen_text or args.point_tools):
+        parser.error("--pointer-head requires observation mode, a single slice and no other target tools")
     if args.window_mode == "kv_surgery" and (args.high, args.low) == (0, 0):
         args.high, args.low = 10500, 6100
     if args.window_mode == "kv_surgery" and not 0 < args.low < args.high <= 14336:
@@ -33,7 +37,8 @@ async def serve():
     await serve_local(parser, "minicpmo55", omni=dict(
         execute=args.allow_input, voice=args.voice, slices=args.slices, dump=False,
         mode=args.window_mode, high=args.high, low=args.low, budget=args.budget,
-        point_tools=args.point_tools, marks=args.marks or args.only_marks or args.gallery,
+        pointer_head=args.pointer_head, point_tools=args.point_tools,
+        marks=args.marks or args.only_marks or args.gallery,
         only_marks=args.only_marks or args.gallery, gallery=args.gallery, screen_text=args.screen_text))
 
 

@@ -87,11 +87,21 @@ class Source:
     size: tuple
     thumbnail: np.ndarray
     marks: dict | None = None
+    overview: np.ndarray | None = None
 
     @classmethod
     def capture(cls, frame, intent):
         return cls(frame.n, frame.t, frame.at, frame.acted, intent, (frame.w, frame.h),
                    pixels(frame)[::4, ::4].copy())
+
+    def changed_near(self, other, x, y):
+        if self.size != other.size:
+            return True
+        # Compare a small region around the proposal in the 1/4 scale thumbnail.
+        i, j = y//4, x//4
+        roi = np.s_[max(i-4, 0):i+5, max(j-4, 0):j+5]
+        diff = np.abs(self.thumbnail[roi].astype(np.int16) - other.thumbnail[roi])
+        return bool(np.any(diff > 24))
 
     def change(self, other):
         if self.size != other.size:

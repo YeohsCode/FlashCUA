@@ -39,8 +39,15 @@ def frame_size(value):
 
 
 def prompt(execute, voice, *, size, point_tools=False, marks=False, only_marks=False, gallery=False,
-           screen_text=False):
+           screen_text=False, pointer=False):
     w, h = frame_size(size)
+    if pointer:
+        if execute or point_tools or marks or only_marks or gallery or screen_text:
+            raise ValueError("pointer is an exclusive observation tool")
+        guide = ("只观察和回答，不操作桌面。用户询问位置或要求点击时，调用一次 propose_target 指出一个可见目标。"
+                 "文字目标用画面上的完整原文，图形用简短的中文颜色和形状。不要给坐标。")
+        return CONTEXT + guide, [function("propose_target", "指出画面里用户要找的一个目标",
+                                         {"target": {"type": "string", "description": "目标文字原文或图形短描述"}})]
     where = f"画面为{w}x{h}，使用像素坐标，左上角为(0,0)，右下角为({w-1},{h-1})"
     description = f"中心像素坐标 x,y，整数x从0到{w-1}，整数y从0到{h-1}"
     only_marks = only_marks or gallery

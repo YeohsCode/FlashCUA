@@ -22,6 +22,8 @@ git -C "$repo" archive "$tree" | tar -xf - -C "$src"
 (
     cd "$src"
     patch -s -p1 < "$here/omni/live-memory.patch"
+    patch -s -p1 < "$here/omni/live-pointer.patch"
+    patch -s -p1 < "$here/omni/live-query.patch"
     cmake -S . -B build -DCMAKE_BUILD_TYPE=Release \
         -DGGML_METAL=ON -DGGML_METAL_EMBED_LIBRARY=ON \
         -DLLAMA_BUILD_TESTS=OFF -DLLAMA_BUILD_EXAMPLES=OFF \

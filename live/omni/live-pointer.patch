@@ -1,0 +1,136 @@
+--- a/tools/omni/omni.h
++++ b/tools/omni/omni.h
+@@ -954,6 +954,8 @@
+     // tokens into unit_history for kv_surgery bookkeeping.
+     int fc_unit_decode_start_pos = 0;
+     std::string fc_current_input_id;
++    // One-based input index requested by the local WebSocket, never a cached frame.
++    std::atomic<int> live_pointer_index{-1};
+     bool fc_unit_speaking = false;
+     std::vector<omni::fc::FcProcessedToolEvent> fc_unit_tool_events;
+     std::vector<std::string> fc_unit_standalone_event_ids;
+--- a/tools/omni/omni_fc.h
++++ b/tools/omni/omni_fc.h
+@@ -90,6 +90,9 @@
+     std::string error;
+     std::vector<FcProcessedToolEvent> tool_events;  // UnitStarted
+     std::vector<std::string> standalone_event_ids;  // UnitStarted
++    // Optional current-frame overview, owned by this UnitStarted event only.
++    std::vector<float> live_pointer;
++    int live_rows = 0, live_cols = 0, live_dim = 0;
+ };
+ 
+ using FcOutputEventCb = std::function<void(const FcOutputEvent &)>;
+--- a/tools/omni/omni.cpp
++++ b/tools/omni/omni.cpp
+@@ -2345,7 +2345,12 @@
+     return in;
+ }
+ 
+-static bool fc_record_unit_prefill(omni_context * ctx_omni, FcUnitInput & in) {
++struct DuplexPrefillPacket;
++static void live_take_overview(omni::fc::FcOutputEvent & ev, DuplexPrefillPacket & packet,
++                               int requested_index, int dim);
++
++static bool fc_record_unit_prefill(omni_context * ctx_omni, FcUnitInput & in,
++                                   DuplexPrefillPacket & packet, int dim) {
+     if (!in.error.empty()) {
+         fc_emit_warning(ctx_omni, "input_event_encoding_failed", in.error);
+     }
+@@ -2371,6 +2376,7 @@
+     ev.input_id = ctx_omni->fc_current_input_id;
+     ev.tool_events = ctx_omni->fc_unit_tool_events;
+     ev.standalone_event_ids = ctx_omni->fc_unit_standalone_event_ids;
++    live_take_overview(ev, packet, ctx_omni->live_pointer_index.load(), dim);
+     fc_emit(ctx_omni, std::move(ev));
+     return fc_sync_history(ctx_omni);
+ }
+@@ -6000,6 +6006,23 @@
+     int                             index = 0;
+ };
+ 
++// The overview has already been consumed by prefill. Never retain it in
++// the session or borrow an earlier input's features for a missing frame.
++static void live_take_overview(omni::fc::FcOutputEvent & ev, DuplexPrefillPacket & packet,
++                               int requested_index, int dim) {
++    if (requested_index <= 0 || requested_index != packet.index || packet.failed ||
++        packet.vision_embed.empty() || packet.vision_grid.empty() || dim <= 0) return;
++    const auto grid = packet.vision_grid.front();
++    if (grid.first <= 0 || grid.second <= 0) return;
++    auto & data = packet.vision_embed.front();
++    const size_t tokens = size_t(grid.first) * size_t(grid.second);
++    if (data.size() % dim || data.size() / dim != tokens) return;
++    ev.live_rows = grid.first;
++    ev.live_cols = grid.second;
++    ev.live_dim = dim;
++    ev.live_pointer = std::move(data);
++}
++
+ struct DuplexDecodeReq {
+     std::string        debug_dir;
+     int                round_idx = -1;
+@@ -12843,7 +12866,7 @@
+         ctx_omni->fc_unit_index += 1;
+         // A protocol violation here means the framework wrote a token the FSM
+         // rejects; keep the KV as written and let the WS layer close the session.
+-        if (!fc_record_unit_prefill(ctx_omni, fc_prepared)) {
++        if (!fc_record_unit_prefill(ctx_omni, fc_prepared, *packet, hidden_size)) {
+             LOG_ERR("O5 FC: unit prefill protocol sync failed: %s\n",
+                     ctx_omni->fc_protocol_error.c_str());
+         }
+@@ -13016,7 +13039,7 @@
+         ctx_omni->duplex_spoken_slot_open = slot && ctx_omni->live_user_text.empty();
+ 
+         if (ctx_omni->fc_mode) {
+-            if (!fc_record_unit_prefill(ctx_omni, fc_in)) {
++            if (!fc_record_unit_prefill(ctx_omni, fc_in, *packet, hidden_size)) {
+                 LOG_ERR("O5 FC: unit prefill protocol sync failed: %s\n",
+                         ctx_omni->fc_protocol_error.c_str());
+             }
+--- a/tools/server/ws_handler.cpp
++++ b/tools/server/ws_handler.cpp
+@@ -1526,6 +1526,13 @@
+             j["unit_index"] = ev.unit_index;
+             j["tool_events"] = std::move(tool_events);
+             j["standalone_events"] = std::move(standalone);
++            if (!ev.live_pointer.empty()) {
++                json & p = j["pointer"];
++                p["rows"] = ev.live_rows;
++                p["cols"] = ev.live_cols;
++                p["dim"] = ev.live_dim;
++                p["data"] = float32_pcm_to_b64(ev.live_pointer.data(), ev.live_pointer.size());
++            }
+             fc_enqueue(out, std::move(j));
+             return;
+         }
+@@ -2028,6 +2035,14 @@
+         });
+     }
+ 
++    // float32_pcm_to_b64 preserves the raw bytes. Advertise only little-endian FP32.
++    const uint32_t one = 1;
++    const char * pointer_env = std::getenv("LIVE_OMNI_POINTER");
++    const bool live_pointer = parsed_init.fc_duplex && octx->version == omni::OmniVersion::O5 &&
++        pointer_env && std::string(pointer_env) == "1" && sizeof(float) == 4 &&
++        *reinterpret_cast<const unsigned char *>(&one) == 1;
++    octx->live_pointer_index.store(-1);
++
+     // Send session.created
+     {
+         json created = make_session_created(session_id, parsed_init.mode,
+@@ -2059,6 +2074,7 @@
+             created["session_config"] = std::move(cfg);
+         }
+         created["live_memory_media"] = 1;
++        if (live_pointer) created["live_pointer"] = 1;
+         created["live_interrupt"] = 1;
+         send_event(created);
+     }
+@@ -2346,6 +2362,7 @@
+                 ? ("unit_" + std::to_string(response_seq)) : parsed_input.input_id;
+ 
+             omni_fc_set_input_id(octx, input_id);
++            octx->live_pointer_index.store(live_pointer && n_frames == 1 ? input_index : -1);
+ 
+             const auto t_prefill_start = std::chrono::steady_clock::now();
+             const double queue_wait_ms = elapsed_ms(t_request_start, t_prefill_start);

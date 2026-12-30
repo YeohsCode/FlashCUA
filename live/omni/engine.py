@@ -55,7 +55,8 @@ def settings(mode="capacity", high=0, low=0):
 
 
 class Engine:
-    def __init__(self, process, http, run, fc):
+    def __init__(self, process, http, run, fc, *, pointer=False):
+        self.pointer = pointer
         self.process, self.http, self.run, self.fc = process, http, run, fc
 
     async def ready(self):
@@ -98,6 +99,8 @@ class Engine:
                     continue
                 if event.get("type") != "session.created" or event.get("live_memory_media") != 1:
                     raise RuntimeError("session handshake failed")
+                if self.pointer and (event.get("live_pointer") != 1 or event.get("live_query") != 1):
+                    raise RuntimeError("O5 pointer support missing")
                 if self.fc:
                     config = event["session_config"]
                     if (event.get("model_family") != "o5" or event.get("live_interrupt") != 1 or
@@ -116,7 +119,9 @@ class Engine:
 
 @asynccontextmanager
 async def engine(*, fc=True, mode="capacity", high=0, low=0,
-                 context=16384, slices=1, validated=False, synthetic_log=None):
+                 context=16384, slices=1, validated=False, synthetic_log=None, pointer=False):
+    if pointer and (not fc or slices != 1 or synthetic_log is not None):
+        raise ValueError("pointer requires single-slice FC without logging")
     if type(slices) is not int or not 1 <= slices <= 9:
         raise ValueError("invalid vision slice budget")
     root = Path(os.environ["OMNI_MODEL"]).expanduser().resolve()
@@ -137,6 +142,8 @@ async def engine(*, fc=True, mode="capacity", high=0, low=0,
         env = settings(mode, high, low) | {"LIVE_OMNI_KEY": key, "TMPDIR": tmp,
                                            "OMNI_O5_DEFAULT_REF_AUDIO": str(ref),
                                            "OMNI_SLICE_CAP": str(slices)}
+        if pointer:
+            env["LIVE_OMNI_POINTER"] = "1"
         started = time.monotonic()
         # Only the offline synthetic benchmark may capture the engine's raw diagnostics.
         process = await asyncio.create_subprocess_exec(
@@ -148,7 +155,7 @@ async def engine(*, fc=True, mode="capacity", high=0, low=0,
                     base_url=f"http://127.0.0.1:{port}", trust_env=False,
                     headers={"Authorization": f"Bearer {key}"},
                     timeout=aiohttp.ClientTimeout(total=300, connect=5)) as http:
-                instance = Engine(process, http, Path(tmp), fc)
+                instance = Engine(process, http, Path(tmp), fc, pointer=pointer)
                 await instance.ready()
                 instance.startup_s = time.monotonic() - started
                 yield instance

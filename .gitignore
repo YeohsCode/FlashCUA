@@ -14,6 +14,12 @@
 /tools/*
 !/tools/*.py
 !/tools/*.sh
+!/tools/o5_grounding/
+/tools/o5_grounding/*
+!/tools/o5_grounding/*.py
+!/tools/o5_grounding/*.sh
+!/tools/o5_grounding/*.cpp
+!/tools/o5_grounding/*.md
 !/tools/windows_click_test.html
 !/tools/overlays.json
 !/tools/requirements*.txt

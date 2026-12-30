@@ -1,0 +1,87 @@
+--- a/tools/server/ws_handler.cpp
++++ b/tools/server/ws_handler.cpp
+@@ -2,6 +2,7 @@
+ #include <atomic>
+ #include <chrono>
+ #include <climits>
++#include <cmath>
+ #include <cstdio>
+ #include <cstdlib>
+ #include <deque>
+@@ -1496,10 +1497,32 @@
+     return tools.dump(-1, ' ', /*ensure_ascii*/ false);
+ }
+ 
++// Called synchronously by the FC decoder. Match o5_grounding/queries.cpp
++// using only input embedding rows, without decoding or touching the KV cache.
++static std::string live_target_query(const llama_model * model, const json & args) {
++    if (!args.is_object() || args.size() != 1 || !args.contains("target")) return {};
++    const auto * text = args.at("target").get_ptr<const std::string *>();
++    if (!text || text->size() > 512 || text->find_first_not_of(" \t\r\n") == std::string::npos) return {};
++    try {
++        const auto * vocab = llama_model_get_vocab(model);
++        if (!vocab) return {};
++        llama_token ids[128];
++        const int n = llama_tokenize(vocab, text->data(), (int) text->size(), ids, 128, false, false);
++        if (n < 1 || n > 128) return {};
++        std::vector<float> rows(n * 2048), avg(2048);
++        if (llama_model_token_embd(model, ids, n, rows.data()) != 0) return {};
++        for (size_t i = 0; i < rows.size(); ++i) avg[i % 2048] += rows[i] / n;
++        for (float v : avg) if (!std::isfinite(v)) return {};
++        return float32_pcm_to_b64(avg.data(), avg.size());
++    } catch (...) {
++        return {}; // A missing optional feature must not fail the tool call.
++    }
++}
++
+ // One FC output event -> zero or more API events.
+ static void fc_translate_event(const std::string & session_id,
+                                const omni::fc::FcOutputEvent & ev,
+-                               FcOutboundQueue & out) {
++                               FcOutboundQueue & out, const llama_model * live_query) {
+     (void) session_id;
+     using Type = omni::fc::FcOutputEventType;
+ 
+@@ -1616,6 +1639,10 @@
+                 call["name"] = ev.name;
+                 if (!ev.arguments_json.empty()) {
+                     json args = json::parse(ev.arguments_json, nullptr, false);
++                    if (live_query && ev.name == "propose_target") {
++                        auto query = live_target_query(live_query, args);
++                        if (!query.empty()) j["pointer_query"] = std::move(query);
++                    }
+                     call["arguments"] = args.is_discarded() ? json(ev.arguments_json) : args;
+                 } else {
+                     call["arguments"] = json::object();
+@@ -2041,6 +2068,9 @@
+     const bool live_pointer = parsed_init.fc_duplex && octx->version == omni::OmniVersion::O5 &&
+         pointer_env && std::string(pointer_env) == "1" && sizeof(float) == 4 &&
+         *reinterpret_cast<const unsigned char *>(&one) == 1;
++    const llama_model * live_query = live_pointer && octx->model &&
++        llama_model_n_embd(octx->model) == 2048 && llama_model_n_embd_inp(octx->model) == 2048
++        ? octx->model : nullptr;
+     octx->live_pointer_index.store(-1);
+ 
+     // Send session.created
+@@ -2075,6 +2105,7 @@
+         }
+         created["live_memory_media"] = 1;
+         if (live_pointer) created["live_pointer"] = 1;
++        if (live_query) created["live_query"] = 1;
+         created["live_interrupt"] = 1;
+         send_event(created);
+     }
+@@ -2171,11 +2202,11 @@
+     if (parsed_init.fc_duplex) {
+         // Liveness heartbeat: the model's own threads (LLM / T2W) emit through
+         // the FC event sink; this is the only progress signal during a long Unit.
+-        octx->fc_event_cb = [fc_out, sess_state](const omni::fc::FcOutputEvent & ev) {
++        octx->fc_event_cb = [fc_out, sess_state, live_query](const omni::fc::FcOutputEvent & ev) {
+             if (sess_state) {
+                 sess_state->last_progress_ns.store(now_ns(), std::memory_order_relaxed);
+             }
+-            fc_translate_event("", ev, *fc_out);
++            fc_translate_event("", ev, *fc_out, live_query);
+         };
+         octx->audio_output_cb = [fc_out, octx, sess_state](const float * samples, int n_samples,
+                                                            int sample_rate, bool /*is_final*/) {
