@@ -1,6 +1,8 @@
 """Offline O5 tool protocol probe. Generated geometry only. Has no Live input link."""
 import argparse
 import asyncio
+import copy
+import re
 import time
 
 import numpy as np
@@ -23,9 +25,61 @@ def synthetic(x, y, confirmed=False):
     return np.asarray(image)
 
 
-async def probe(instance, cfg, x, y):
+MODES = ("grid", "pixels", "qwen")
+# Fixed OpenBMB O5 single-slice overview for this benchmark's 1280x736 input.
+# image_size=448, rounded to multiples of 4 * patch_size (14).
+OVERVIEW = (616, 336)
+
+
+def instructions(cfg, mode):
+    """Change only the coordinate instructions, keeping O5's point tool schema."""
     system, tools = gui.prompt(True, cfg.voice, point_tools=cfg.point_tools, marks=cfg.marks, only_marks=cfg.only_marks,
                                gallery=cfg.gallery)
+    if mode == "grid":
+        return system, tools
+    # FlashCUA's Qwen hint says 720, but execution always uses all 736 rows.
+    width, height = {"pixels": (1280, 736), "qwen": (1280, 720), "overview": OVERVIEW}[mode]
+    grid = "左上角为(0,0)，右下角为(999,999)"
+    if system.count(grid) != 1:
+        raise ValueError("unexpected O5 coordinate prompt")
+    system = system.replace(grid, f"画面为{width}x{height}，使用像素坐标，左上角为(0,0)，右下角为({width-1},{height-1})")
+    tools = copy.deepcopy(tools)
+    for tool in tools:
+        props = tool["function"]["parameters"]["properties"]
+        if "point" in props:
+            props["point"] = {"type": "string", "description":
+                              f"中心像素坐标 x,y，整数x从0到{width-1}，整数y从0到{height-1}"}
+    return system, tools
+
+
+def click_position(call, mode, point_tools):
+    """Return the first action's source-frame coordinates without emitting input."""
+    if mode != "grid" and isinstance(call, dict) and call.get("name") == "click":
+        args = call.get("arguments")
+        if (set(call) != {"name", "arguments"} or type(args) is not dict or
+                set(args) != {"point"} or type(args["point"]) is not str):
+            raise ValueError("invalid_fields")
+        value = args["point"]
+        if value.startswith("(") and value.endswith(")"):
+            value = value[1:-1]
+        match = re.fullmatch(r" *([0-9]{1,4}) *, *([0-9]{1,3}) *", value)
+        if not match:
+            raise ValueError("invalid_point")
+        a, b = map(int, match.groups())
+        width, height = OVERVIEW if mode == "overview" else (1280, 736)
+        if a >= width or b >= height:
+            raise ValueError("out_of_range")
+        return "click", (a*1279/(width-1), b*735/(height-1))
+    action = gui.parse(call, point_tools=point_tools)
+    if action.kind != "click":
+        return action.kind, None
+    args = call["arguments"]
+    a, b = gui.coordinates(args["point"]) if point_tools else (args["x"], args["y"])
+    return action.kind, (a*1279/999, b*735/999)
+
+
+async def probe(instance, cfg, x, y, mode):
+    system, tools = instructions(cfg, mode)
     raw = [synthetic(x, y, value) for value in (False, True)]
     if cfg.marks or cfg.only_marks or cfg.gallery:
         from omni.marks import gallery, label
@@ -41,7 +95,9 @@ async def probe(instance, cfg, x, y):
         t = time.monotonic()
         elapsed = lambda: round(time.monotonic() - t, 3)
         calls = set()
-        report(target=(round(x*999/1279),round(y*999/735)), slices=cfg.slices)
+        w, h = {"grid": (1000, 1000), "overview": OVERVIEW}.get(mode, (1280, 736))
+        target = (round(x*(w-1)/1279), round(y*(h-1)/735))
+        report(target=target, center=[x, y], coordinates=mode, slices=cfg.slices)
 
         async def write():
             for i in range(cfg.seconds):
@@ -66,6 +122,7 @@ async def probe(instance, cfg, x, y):
                     if uid in calls:
                         raise RuntimeError("duplicate tool ID")
                     calls.add(uid)
+                    point = error = None
                     try:
                         if (cfg.marks or cfg.only_marks or cfg.gallery) and call and call.get("name") == "click_mark":
                             key = call.get("arguments", {}).get("id")
@@ -75,20 +132,20 @@ async def probe(instance, cfg, x, y):
                             report(mark=key, unit=i)
                             a, b = box.point(1280,736)
                             call = {"name": "click", "arguments": {"x": a, "y": b}}
-                        act = gui.parse(call, point_tools=cfg.point_tools)
-                        args = call["arguments"]
-                        if act.kind == "click" and cfg.point_tools:
-                            a, b = gui.coordinates(args["point"])
-                            args = dict(x=a, y=b)
-                        hit = (act.kind == "click" and
-                               (args["x"]*1279/999-x)**2 + (args["y"]*735/999-y)**2 <= 32**2)
+                        kind, point = click_position(call, mode, cfg.point_tools)
+                        if point is not None:
+                            error = float(np.hypot(point[0]-x, point[1]-y))
+                        hit = error is not None and error <= 32
                         result = dict(status="delivered", screen_changed=hit and not confirmed,
                                       needs_visual_check=True)
-                        if act.kind == "finish":
+                        if kind == "finish":
                             result = dict(status="noted")
                         confirmed |= hit
                     except ValueError as exc:
                         result = dict(status="invalid_arguments", code=str(exc))
+                    if len(calls) == 1:
+                        report(first=mode, center=[x, y], prediction=point, error=error,
+                               hit=error is not None and error <= 32, t=elapsed())
                     if not call:
                         report(error=event.get("error"), synthetic_response=event.get("full_text"))
                     report(done=uid, call=call, unit=i, result=result, t=elapsed())
@@ -102,6 +159,8 @@ async def probe(instance, cfg, x, y):
                     report(reply=text, unit=i)
         async with asyncio.timeout(cfg.seconds*5+30):
             await asyncio.gather(write(), read())
+        if not calls:
+            report(first=mode, center=[x, y], prediction=None, error=None, hit=False, t=None)
         report(hit=confirmed, calls=len(calls), elapsed=elapsed())
 
 
@@ -119,7 +178,6 @@ def targets(cfg):
 
 async def mlx_first_click(spots):
     """Same RGB task and first-point score. Quiet discards every output packet."""
-    import re
     import backends
     import session
     from server import Quiet
@@ -154,8 +212,12 @@ async def main(cfg):
         return await mlx_first_click(spots)
     async with engine(mode="kv_surgery", high=cfg.high, low=cfg.low,
                       slices=cfg.slices, validated=cfg.verified) as instance:
-        for x, y in spots:
-            await probe(instance, cfg, x, y)
+        for index, (x, y) in enumerate(spots):
+            # Rotate run order across targets. Each probe has an independent session.
+            start = index % len(MODES)
+            modes = MODES[start:] + MODES[:start] if cfg.coordinates == "compare" else (cfg.coordinates,)
+            for mode in modes:
+                await probe(instance, cfg, x, y, mode)
 
 
 if __name__ == "__main__":
@@ -164,7 +226,9 @@ if __name__ == "__main__":
     parser.add_argument("--voice", action="store_true")
     parser.add_argument("--slices", type=int, default=1)
     parser.add_argument("--seconds", type=int, default=8)
-    parser.add_argument("--cases", type=int, choices=[1, 2, 3], default=1)
+    parser.add_argument("--cases", type=int, default=1)
+    parser.add_argument("--coordinates", choices=(*MODES, "compare", "overview"), default="grid",
+                        help="O5 point-tool coordinate convention (offline only)")
     parser.add_argument("--seed", type=int, help="draw fresh positions for a held-out check")
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--mlx", action="store_true", help="first proposal only, same positions via local Qwen4")
@@ -175,4 +239,13 @@ if __name__ == "__main__":
     parser.add_argument("--budget", type=int, default=0)
     parser.add_argument("--high", type=int, default=10500)
     parser.add_argument("--low", type=int, default=6100)
-    asyncio.run(main(parser.parse_args()))
+    cfg = parser.parse_args()
+    if cfg.coordinates != "grid" and not cfg.point_tools:
+        parser.error("--coordinates other than grid requires --point-tools")
+    if cfg.coordinates == "overview" and cfg.slices != 1:
+        parser.error("--coordinates overview requires --slices 1")
+    if cfg.cases < 1:
+        parser.error("--cases must be positive")
+    if cfg.cases > 3 and cfg.seed is None:
+        parser.error("more than three cases requires --seed")
+    asyncio.run(main(cfg))
