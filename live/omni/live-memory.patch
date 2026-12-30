@@ -1,0 +1,209 @@
+--- a/tools/server/ws_handler.cpp
++++ b/tools/server/ws_handler.cpp
+@@ -755,6 +755,17 @@
+     out.close();
+     if (!out) return "";
+     return path;
++}
++
++static bool live_append(omni_context * ctx, const ParsedInput & input, int index, int slices) {
++    if (input.video_frames_b64.size() > 1) return false;
++    std::vector<uint8_t> frame;
++    if (!input.video_frames_b64.empty()) {
++        frame = b64_decode(input.video_frames_b64.front());
++        if (frame.empty()) return false;
++    }
++    return live_duplex_prefill(ctx, index, slices,
++                               b64_to_float32_pcm(input.audio_b64), std::move(frame));
+ }
+ 
+ std::string TempMediaFiles::write_audio_wav(const std::string & b64, const std::string & temp_dir, int counter) {
+@@ -2047,6 +2058,7 @@
+             cfg["unit_policy"] = std::move(policy);
+             created["session_config"] = std::move(cfg);
+         }
++        created["live_memory_media"] = 1;
+         send_event(created);
+     }
+     append_frame_metrics(metrics_csv, 0, "init",
+@@ -2329,27 +2341,6 @@
+ 
+             stamp_input(); // frame queued: /live can tell idle from stalled
+             const int input_index = ++msg_counter;
+-            std::string audio_path = TempMediaFiles::write_audio_wav(
+-                parsed_input.audio_b64, temp_dir, input_index);
+-            if (audio_path.empty()) {
+-                fail_fast(session_id, "audio_decode_failed");
+-                return;
+-            }
+-            std::string image_path;
+-            if (n_frames == 1) {
+-                image_path = TempMediaFiles::write_image_jpeg(
+-                    parsed_input.video_frames_b64[0], temp_dir, input_index);
+-                if (image_path.empty()) {
+-                    fs::remove(audio_path);
+-                    fail_fast(session_id, "video_decode_failed");
+-                    return;
+-                }
+-            }
+-            retained_media_files.push_back(audio_path);
+-            if (!image_path.empty()) {
+-                retained_media_files.push_back(image_path);
+-            }
+-
+             const std::string input_id = parsed_input.input_id.empty()
+                 ? ("unit_" + std::to_string(response_seq)) : parsed_input.input_id;
+ 
+@@ -2363,7 +2354,7 @@
+                 if (max_slice < 1 && session_max_slice >= 1) {
+                     max_slice = session_max_slice;
+                 }
+-                if (!stream_prefill(octx, audio_path, image_path, input_index, max_slice)) {
++                if (!live_append(octx, parsed_input, input_index, max_slice)) {
+                     close_reason = "prefill_failed";
+                     goto cleanup;
+                 }
+@@ -2764,7 +2755,6 @@
+             }
+ 
+             stamp_input(); // frame queued: /live can tell idle from stalled
+-            TempMediaFiles tmp_files;
+             int input_index = ++msg_counter;
+             double prefill_ms = 0.0;
+             int turn_vision_slices = parsed_input.video_frames_b64.empty() ? 0 : 1;
+@@ -2786,18 +2776,6 @@
+                 }
+                 return ev;
+             };
+-
+-            // Write audio to temp WAV
+-            if (!parsed_input.audio_b64.empty()) {
+-                tmp_files.audio_path = TempMediaFiles::write_audio_wav(
+-                    parsed_input.audio_b64, temp_dir, input_index);
+-            }
+-
+-            // Write first video frame to temp image
+-            if (!parsed_input.video_frames_b64.empty()) {
+-                tmp_files.image_path = TempMediaFiles::write_image_jpeg(
+-                    parsed_input.video_frames_b64[0], temp_dir, input_index);
+-            }
+ 
+             // Prefill
+             {
+@@ -2807,9 +2785,7 @@
+                 }
+                 const auto t_prefill_start = std::chrono::steady_clock::now();
+                 std::lock_guard<std::mutex> lock(octx_mutex);
+-                if (!stream_prefill(octx, tmp_files.audio_path, tmp_files.image_path,
+-                                    input_index, max_slice)) {
+-                    tmp_files.cleanup();
++                if (!live_append(octx, parsed_input, input_index, max_slice)) {
+                     close_reason = "prefill_failed";
+                     goto cleanup;
+                 }
+@@ -2817,11 +2793,6 @@
+             }
+             stamp_progress(); // prefill finished
+ 
+-            if (!tmp_files.audio_path.empty()) retained_media_files.push_back(tmp_files.audio_path);
+-            if (!tmp_files.image_path.empty()) retained_media_files.push_back(tmp_files.image_path);
+-            tmp_files.audio_path.clear();
+-            tmp_files.image_path.clear();
+-
+             // force_listen: caller forces this frame to LISTEN. It still goes
+             // through stream_decode: the duplex LLM thread pairs every prefill
+             // with one decode, and the forced LISTEN is applied there after the
+--- a/tools/omni/omni.cpp
++++ b/tools/omni/omni.cpp
+@@ -11670,7 +11670,7 @@
+                     dir += suffix;
+                 }
+                 dir += "/tts_wav";
+-                if (!ctx->duplex_unit_cb && !unit_pcm.empty() && cross_platform_mkdir_p(dir)) {
++                if (!ctx->duplex_mode && !ctx->duplex_unit_cb && !unit_pcm.empty() && cross_platform_mkdir_p(dir)) {
+                     const int base = ctx->duplex_mode && event->round_idx < 0
+                             ? ctx->wav_turn_base.load() : std::max(0, event->round_idx) * 1000;
+                     auto path = dir + "/wav_" + std::to_string(base + wav_index++) + ".wav";
+@@ -14713,6 +14713,19 @@
+ // ===== END DUPLEX PIPELINE ==================================================
+ // ============================================================================
+ 
++// Live only submits owned in-memory audio and video to the O5 duplex queues.
++bool live_duplex_prefill(omni_context * ctx, int index, int max_slices,
++                         std::vector<float> pcm, std::vector<uint8_t> jpeg) {
++    if (!ctx || ctx->version != omni::OmniVersion::O5 || !ctx->duplex_mode ||
++        !ctx->async || index < 1 || !ctx->system_prompt_initialized || !ctx->duplex ||
++        pcm.size() != 16000) {
++        return false;
++    }
++    return duplex_prefill(ctx, "", "", index, max_slices,
++            std::make_shared<std::vector<float>>(std::move(pcm)),
++            jpeg.empty() ? nullptr : std::make_shared<std::vector<uint8_t>>(std::move(jpeg)));
++}
++
+ bool stream_prefill(struct omni_context * ctx_omni, std::string aud_fname, std::string img_fname, int index, int max_slice_nums, std::string text) {
+ 
+     if (ctx_omni->duplex_mode && ctx_omni->async && index > 0
+--- a/tools/omni/omni.h
++++ b/tools/omni/omni.h
+@@ -1054,6 +1054,10 @@
+ 
+ 
+ void omni_stop_threads(struct omni_context * ctx_omni);
++
++// Live only submits owned in-memory audio and video to the O5 duplex queues.
++bool live_duplex_prefill(omni_context * ctx, int index, int max_slices,
++                         std::vector<float> pcm, std::vector<uint8_t> jpeg);
+ 
+ bool stream_prefill(struct omni_context * ctx_omni,
+                             std::string aud_fname,
+--- a/tools/server/server-omni.cpp
++++ b/tools/server/server-omni.cpp
+@@ -159,7 +159,21 @@
+         LOG_ERR("Failed to initialize TLS: check --ssl-cert-file and --ssl-key-file\n");
+         return 1;
+     }
++    // The Live parent passes a per-process credential, never a command-line flag.
++    const char * key = std::getenv("LIVE_OMNI_KEY");
++    if (params.hostname != "127.0.0.1" || !key || std::strlen(key) < 32) return 1;
++    const std::string auth = std::string("Bearer ") + key;
++    auto allowed = [&](const httplib::Request & req) {
++        return !req.has_header("Origin") && req.get_header_value("Authorization") == auth;
++    };
+     auto & svr = *server;
++    svr.set_pre_routing_handler([&](const httplib::Request & req, httplib::Response & res) {
++        if (!allowed(req)) {
++            res.status = 403;
++            return httplib::Server::HandlerResponse::Handled;
++        }
++        return httplib::Server::HandlerResponse::Unhandled;
++    });
+ 
+     llama_backend_init();
+     llama_numa_init(params.numa);
+@@ -189,13 +203,13 @@
+ 
+     // GET /health
+     svr.Get("/health", [&](const httplib::Request &, httplib::Response & res) {
+-        json health = {{"status", "ok"}, {"engine", "comni"}};
++        json health = {{"status", "ok"}, {"engine", "comni"}, {"live_memory_media", 1}};
+         res.set_header("X-Engine", "comni");
+         res_ok(res, health);
+     });
+ 
+     svr.Get("/v1/health", [&](const httplib::Request &, httplib::Response & res) {
+-        json health = {{"status", "ok"}, {"engine", "comni"}};
++        json health = {{"status", "ok"}, {"engine", "comni"}, {"live_memory_media", 1}};
+         res.set_header("X-Engine", "comni");
+         res_ok(res, health);
+     });
+@@ -573,7 +587,8 @@
+     //
+     // Backend Protocol (WebSocket + HTTP unary)
+     //
+-    svr.WebSocket("/backend", [&](const httplib::Request &, httplib::ws::WebSocket & ws) {
++    svr.WebSocket("/backend", [&](const httplib::Request & req, httplib::ws::WebSocket & ws) {
++        if (!allowed(req)) return;
+         handle_ws_backend(ws, state.session_mgr, params,
+                           /*model*/nullptr, /*ctx*/nullptr,
+                           state.octx, state.octx_mutex, state.temp_root);

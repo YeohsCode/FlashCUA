@@ -80,6 +80,11 @@ __pycache__/
 !/live/prompt.txt
 !/live/vllm.patch
 !/live/VLLM_BASE
+!/live/omni/
+/live/omni/*
+!/live/omni/*.py
+!/live/omni/manifest.json
+!/live/omni/*.patch
 !/live/backends/
 /live/backends/*
 !/live/backends/*.py
