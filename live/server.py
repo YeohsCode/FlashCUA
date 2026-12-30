@@ -18,9 +18,31 @@ import wire
 sys.dont_write_bytecode = True
 
 
-def options(run):  # settings can change between sessions without a restart
+def mlx_options(o):
+    o = {"sizes": [[1280, 736]], **o, "dump": o.get("dump") is True}
+    o.pop("audio", None)
+    return o
+
+
+def options(run, *, mlx=False):  # settings can change between sessions without a restart
     p = run / "options.json"
-    return json.loads(p.read_text()) if p.exists() else {}
+    o = json.loads(p.read_text()) if p.exists() else {}
+    return mlx_options(o) if mlx else o
+
+
+def timings(log):
+    # Even without screenshots, Live logs normally include typed instructions,
+    # action text, and model reasoning. Keep only measurements on the local Mac.
+    keys = set("n frame t_cap got start p first end v tokens prompt cached cut est "
+               "redo rtt clock offset utc_base_ms did done at ms prepared shrunk submitted stopped "
+               "key_action pointer_action text_action token_limit".split())
+    out = []
+    for row in log:
+        item = {k: v for k, v in row.items() if k in keys and type(v) in (int, float)}
+        if "error" in row:
+            item["failed"] = 1  # The client can acknowledge a refused input too.
+        out.append(item)
+    return out
 
 
 class Quiet:
@@ -84,10 +106,19 @@ async def hear(run, s):
     return asyncio.create_task(back())
 
 
-async def main(run, argv, *, backend=None, wait_for_go=True):
+async def main(run, argv, *, backend=None, wait_for_go=True, on_ready=None):
+    mlx = (os.environ.get("LIVE_ENGINE") == "mlx" if backend is None
+           else getattr(backend, "__name__", "") == "backends.mlx")
+    if mlx:
+        os.environ.update(LIVE_LOOPBACK="1", LIVE_BIND="127.0.0.1", HF_HUB_OFFLINE="1",
+                          TRANSFORMERS_OFFLINE="1")
+        if not os.environ.get("LIVE_KEY"):
+            sys.exit("MLX requires a private session key. Use live/mlx.sh serve.")
     if backend is None:
         backend = backends.load(os.environ.get("LIVE_ENGINE", "vllm"))
     net = wire.Net(os.environ["LIVENET"])
+    if mlx and not (hasattr(net.l, "ln_loopback") and net.l.ln_loopback() == 1):
+        sys.exit("Rebuild live/net with loopback support before serving MLX.")
     listener = net.listen(int(os.environ.get("LIVE_PORT", "9000")))
     links = queue.Queue()
     serving = False
@@ -111,10 +142,10 @@ async def main(run, argv, *, backend=None, wait_for_go=True):
         await asyncio.sleep(0.1)
     t0 = time.time()
     async with backend.client(argv) as engine:
-        sizes = [tuple(x) for x in options(run).get("sizes", [[1920, 1088]])]
+        sizes = [tuple(x) for x in options(run, mlx=mlx).get("sizes", [[1920, 1088]])]
         while True:
             try:
-                opts = options(run)
+                opts = options(run, mlx=mlx)
                 cls, frames = backend.bind(engine, opts)
                 await cls.warm(engine, frames, sizes, opts, Quiet())
                 break
@@ -137,7 +168,7 @@ async def main(run, argv, *, backend=None, wait_for_go=True):
             import subprocess
 
             me, sock = Path(__file__).parent / "ears.py", run / "ears.sock"
-            if not os.environ.get("ASR_DIR") or (
+            if mlx or not os.environ.get("ASR_DIR") or (
                 ears_p and ears_p.poll() is None and ears_p.m == me.stat().st_mtime
             ):
                 return
@@ -154,6 +185,8 @@ async def main(run, argv, *, backend=None, wait_for_go=True):
         await ears_up()
         serving = True
         (run / "ready").write_text(f"{time.time() - t0:.0f}")
+        if on_ready is not None:
+            on_ready()
         print(f"ready after {time.time() - t0:.0f} s", flush=True)
         k = 0
         while True:
@@ -165,12 +198,14 @@ async def main(run, argv, *, backend=None, wait_for_go=True):
                 continue
             k += 1
             reload_code(backend)
-            o = options(run)
+            o = options(run, mlx=mlx)
+            # A client's runtime options must not turn on content logging.
+            metrics_only = mlx and o.get("dump") is not True
             print(f"session {k}: round trip {link.rtt():.1f} ms, options {o}", flush=True)
             cls, frames = backend.bind(engine, o, frames)
             s = cls(engine, link, frames, o)
             try:
-                ears = await hear(run, s)
+                ears = None if mlx else await hear(run, s)
             except OSError:
                 if not s.optional_audio:
                     raise
@@ -187,15 +222,20 @@ async def main(run, argv, *, backend=None, wait_for_go=True):
             over = asyncio.create_task(newest())
             try:
                 await s.run()
+            except asyncio.CancelledError:
+                s.closed = True
+                link.close()
+                raise
             except Exception:
                 import traceback
 
                 traceback.print_exc()
                 s.closed = True
-            beat.cancel()
-            over.cancel()
-            if ears:
-                ears.cancel()
+            finally:
+                beat.cancel()
+                over.cancel()
+                if ears:
+                    ears.cancel()
             if s.dumping:
                 await asyncio.gather(*s.dumping, return_exceptions=True)
             # Only complete logs may be picked up by the launcher.
@@ -203,7 +243,7 @@ async def main(run, argv, *, backend=None, wait_for_go=True):
             if s.timestamp_logs and o.get("timestamp_logs"):
                 log = run / f"session{time.time_ns()}.json"
             tmp = log.with_suffix(".tmp")
-            tmp.write_text(json.dumps(s.log))
+            tmp.write_text(json.dumps(timings(s.log) if metrics_only else s.log))
             tmp.replace(log)
             print(f"session {k} over: {len(s.log)} entries", flush=True)
             await asyncio.sleep(0.5)

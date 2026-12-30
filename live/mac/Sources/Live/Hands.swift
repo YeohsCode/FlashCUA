@@ -6,6 +6,35 @@ final class Hands {
     let area: () -> CGRect                    // what the picture shows, in global points
     var units = (999.0, 999.0)                // the largest X and Y; the server says which
     let pid: pid_t?                           // only to this process, without moving the real pointer (tests); nil: the whole machine
+    var window: (() -> WindowBinding?)?
+    var canPost: (() -> Bool)?
+    private var target: WindowBinding?
+    private var rejected = false
+    private var inputEpoch = 0  // only accessed on q
+    private var inputCurrent: Bool {
+        guard let target else { return true }
+        return !rejected && lock.withLock { epoch == inputEpoch } && target == window?() && (canPost?() ?? true)
+    }
+    private var editing: WindowBinding?
+    private func endEditing() {
+        editing?.localKeyState(false)
+        editing = nil
+    }
+    // Keep AppKit's local editing state for this binding until a real
+    // task boundary. A fixed timeout can expire during a model turn,
+    // turning each intended edit into another activation-only click.
+    private func prepareForInput(_ w: WindowBinding) {
+        if let active = editing, active.pid == w.pid {
+            // Activation belongs to the application. Deactivating it when
+            // its own menu becomes the new surface dismisses that menu.
+            editing = w
+            return
+        }
+        endEditing()
+        w.localKeyState(true)
+        editing = w
+        gap(40)
+    }
     let dry: Bool
     static let mark: Int64 = 0x4C495645       // on every event of ours, so that the stop key only reacts to the user's
     private let q = DispatchQueue(label: "hands", qos: .userInteractive), src = CGEventSource(stateID: .hidSystemState)
@@ -21,25 +50,107 @@ final class Hands {
     var pointer: CGPoint { at }
     private var userAt: CGPoint?, steps = 0
     private static let pointing: Set<String> = ["click", "right", "middle", "double", "triple", "move", "mousedown", "drag", "scroll"], restoring: Set<String> = ["click", "right", "middle", "double", "triple", "drag", "scroll"]
-    init(area: @escaping () -> CGRect, pid: pid_t? = nil, dry: Bool = false) { self.area = area; self.pid = pid; self.dry = dry; at = CGEvent(source: nil)?.location ?? .zero; src?.localEventsSuppressionInterval = 0 }
+    init(area: @escaping () -> CGRect, pid: pid_t? = nil, dry: Bool = false) { self.area = area; self.pid = pid; self.dry = dry; at = pid == nil ? CGEvent(source: nil)?.location ?? .zero : .zero; src?.localEventsSuppressionInterval = 0 }
 
     /// Drops everything that has not been carried out yet.
-    func drop() { lock.lock(); epoch += 1; lock.unlock(); q.async { self.letGo() } }
-    func run(_ s: Step, done: @escaping (Double) -> Void) {
-        lock.lock(); let e = epoch; lock.unlock()
-        q.async { self.lock.lock(); let ok = e == self.epoch; self.lock.unlock(); if ok { if self.dry { self.preview(s) } else { self.perform(s) }; done(Clock.ms()) } }
+    func drop(keepEditing: Bool = false) {
+        lock.withLock { epoch += 1 }
+        q.async {
+            self.letGo()
+            self.pressedSurface = nil
+            if !keepEditing { self.endEditing() }
+        }
     }
-    private func post(_ e: CGEvent?) { guard let e else { return }; e.setIntegerValueField(.eventSourceUserData, value: Hands.mark); if let pid { e.postToPid(pid) } else { e.post(tap: .cghidEventTap) } }
+    // Unlike physical input this bookkeeping must survive a cancellation,
+    // or the next task can wait forever for the last frame acknowledgement.
+    func afterInputs(_ body: @escaping (Double) -> Void) { q.async { body(Clock.ms()) } }
+    func run(_ s: Step, valid: (() -> Bool)? = nil, refused: (() -> Void)? = nil, done: @escaping (Double) -> Void) {
+        let e = lock.withLock { epoch }
+        q.async {
+            guard self.lock.withLock({ e == self.epoch }) else { refused?(); return }
+            let binding = self.window?()
+            guard self.window == nil || binding != nil, valid?() ?? true else { refused?(); return }
+            self.inputEpoch = e
+            self.target = binding
+            self.rejected = false
+            defer { self.target = nil }
+            guard self.inputCurrent else { refused?(); return }
+            if self.dry { self.preview(s) } else { self.perform(s) }
+            guard !self.rejected, self.lock.withLock({ e == self.epoch }) else { refused?(); return }
+            done(Clock.ms())
+        }
+    }
+    private func post(_ e: CGEvent?, to recipient: WindowBinding? = nil, releasing: Bool = false) {
+        guard let e else { rejected = true; return }
+        e.setIntegerValueField(.eventSourceUserData, value: Hands.mark)
+        if let pid {
+            if window != nil {
+                guard let target, target.pid == pid else { rejected = true; return }
+                if !inputCurrent {
+                    // A correction can arrive between the two halves of a
+                    // keystroke or click. Only finish the release, and only
+                    // while that same window is still in the background.
+                    rejected = true
+                    guard releasing || e.type == .keyUp || e.type == .leftMouseUp ||
+                          e.type == .rightMouseUp || e.type == .otherMouseUp,
+                          canPost?() == true, target.current else { return }
+                }
+                (recipient ?? target).address(e)
+            }
+            e.postToPid(pid)
+        } else { e.post(tap: .cghidEventTap) }
+    }
     private func gap(_ ms: Double) { usleep(UInt32(ms * 1000)) }
     private func point(_ a: [String], _ i: Int) -> CGPoint? {
         guard a.count >= i + 2, let x = Double(a[i]), let y = Double(a[i + 1]) else { return nil }; let r = area()
         return CGPoint(x: r.minX + min(max(x, 0), units.0) / units.0 * (r.width - 1), y: r.minY + min(max(y, 0), units.1) / units.1 * (r.height - 1))
     }
-    private func mouse(_ t: CGEventType, _ b: CGMouseButton = .left, _ n: Int64 = 1, _ f: CGEventFlags = []) { let e = CGEvent(mouseEventSource: src, mouseType: t, mouseCursorPosition: at, mouseButton: b); e?.setIntegerValueField(.mouseEventClickState, value: n); e?.flags = f; post(e) }
+    // A drag and its release stay with the surface that got mouseDown.
+    // A menu item drawn over the parent needs the small window's local
+    // coordinates and window number without a new activation event.
+    private var pressedSurface: WindowBinding?
+    private var pressNumber: Int64 = 0
+    private let traceWindow = ProcessInfo.processInfo.environment["LIVE_TRACE_WINDOW"] == "1"
+    private func mouse(_ t: CGEventType, _ b: CGMouseButton = .left, _ n: Int64 = 1, _ f: CGEventFlags = []) {
+        var recipient: WindowBinding?
+        if window != nil {
+            guard let target else { return }
+            switch t {
+            case .leftMouseUp, .rightMouseUp, .otherMouseUp:
+                recipient = pressedSurface
+                pressedSurface = nil
+            case .leftMouseDragged, .rightMouseDragged, .otherMouseDragged:
+                recipient = pressedSurface
+            default:
+                recipient = target.destination(at: at)
+                if t == .leftMouseDown || t == .rightMouseDown || t == .otherMouseDown {
+                    pressedSurface = recipient
+                    // A tracked gesture has one number for both button events.
+                    pressNumber = pressNumber % 32767 + 1
+                    if traceWindow, let recipient {
+                        let local = recipient.local(at)
+                        let kind = recipient == target ? "window" : "child"
+                        let bounds = recipient.frame
+                        let entry = "mouse \(pressNumber) \(kind) \(Int(bounds.width))x\(Int(bounds.height)) at \(Int(local.x)),\(Int(local.y))\n"
+                        FileHandle.standardError.write(Data(entry.utf8))
+                    }
+                }
+            }
+            guard recipient != nil else { rejected = true; return }
+        }
+        let e = CGEvent(mouseEventSource: src, mouseType: t, mouseCursorPosition: at, mouseButton: b)
+        if recipient != nil, t != .mouseMoved {
+            e?.setIntegerValueField(.mouseEventNumber, value: pressNumber)
+            e?.setDoubleValueField(.mouseEventPressure, value: pressedSurface == nil ? 0 : 1)
+        }
+        e?.setIntegerValueField(.mouseEventClickState, value: n)
+        e?.flags = f
+        post(e, to: recipient)
+    }
     private func click(_ p: CGPoint?, _ b: CGMouseButton, _ n: Int, _ f: CGEventFlags) {
         let (d, u): (CGEventType, CGEventType) = b == .left ? (.leftMouseDown, .leftMouseUp) : b == .right ? (.rightMouseDown, .rightMouseUp) : (.otherMouseDown, .otherMouseUp)
-        if let p { at = p; mouse(.mouseMoved, .left, 0, f); gap(1) }
-        for k in 1...n { mouse(d, b, Int64(k), f); gap(4); mouse(u, b, Int64(k), f); if k < n { gap(20) } }
+        if let p { at = p; mouse(.mouseMoved, .left, 0, f); gap(target == nil ? 1 : 15) }
+        for k in 1...n { mouse(d, b, Int64(k), f); gap(target == nil ? 4 : 24); mouse(u, b, Int64(k), f); if k < n { gap(target == nil ? 20 : 52) } }
     }
     /// What is wrong with a step, in words for the model; nil if it can be carried out. A step with an error is not carried out at all.
     static func problem(_ s: Step) -> String? {
@@ -65,6 +176,13 @@ final class Hands {
     }
     func perform(_ s: Step) {
         steps += 1
+        let local: WindowBinding?
+        switch s {
+        case .event(let name, _, _) where Hands.pointing.contains(name) || name == "key" || name == "type": local = target
+        case .text: local = target
+        default: local = nil
+        }
+        if let local { prepareForInput(local); guard inputCurrent else { rejected = true; return } }
         guard case .event(let name, let a, let held) = s else { if case .text(let t) = s { tell("type", [], t); type(t) }; return }
         let p = places(name, a); tell(name, p, label(name, a, held))
         if lead > 0, !p.isEmpty, Hands.pointing.contains(name) { gap(lead) }
@@ -114,7 +232,7 @@ final class Hands {
         case "mouseup": if let p = point(a, 0) { glide(p, f) }; mouse(.leftMouseUp, .left, 1, f); mouseHeld = false
         case "keydown": keyDown(a)
         case "keyup": keyUp(a)
-        case "done", "fail": letGo()
+        case "done", "fail", "answer": letGo(); endEditing()
         case "drag":
             guard let p = point(a, 0), let to = point(a, 2) else { return }
             at = p; mouse(.mouseMoved, .left, 0, f); gap(2); mouse(.leftMouseDown, .left, 1, f); gap(10)
@@ -123,14 +241,34 @@ final class Hands {
         case "scroll":
             guard let n = a.first.flatMap(Double.init) else { return }
             if let p = point(a, 1) { at = p; mouse(.mouseMoved, .left, 0, f); gap(1) }
-            let e = CGEvent(scrollWheelEvent2Source: src, units: .line, wheelCount: 1, wheel1: Int32(min(max(n * 3, -300), 300)), wheel2: 0, wheel3: 0); e?.location = at; e?.flags = f; post(e)
+            let recipient = target?.destination(at: at)
+            guard target == nil || recipient != nil else { rejected = true; return }
+            let e = CGEvent(scrollWheelEvent2Source: src, units: .line, wheelCount: 1, wheel1: Int32(min(max(n * 3, -300), 300)), wheel2: 0, wheel3: 0); e?.location = at; e?.flags = f; post(e, to: recipient)
         case "key": press(a)
         default: break                        // noop, pause, answer: nothing for the hands
         }
     }
     private func type(_ t: String) {
         for line in t.split(separator: "\n", omittingEmptySubsequences: false).enumerated() {
+            guard inputCurrent else { rejected = true; return }
             if line.offset > 0 { tap(CGKeyCode(kVK_Return), []) }
+            if target != nil {
+                // Some AppKit text services discard multi-character input
+                // on a single virtual key. Keep a composed character intact
+                // on both halves of the same keypress.
+                for c in line.element {
+                    guard inputCurrent else { rejected = true; return }
+                    let scalars = Array(c.utf16)
+                    for down in [true, false] {
+                        let event = CGEvent(keyboardEventSource: nil, virtualKey: CGKeyCode(kVK_ANSI_A), keyDown: down)
+                        event?.flags = []
+                        event?.keyboardSetUnicodeString(stringLength: scalars.count, unicodeString: scalars)
+                        post(event)
+                    }
+                    gap(4)
+                }
+                continue
+            }
             var u = Array(line.element.utf16)[...]
             while !u.isEmpty { var n = min(20, u.count); if n < u.count, UTF16.isLeadSurrogate(u[u.startIndex + n - 1]) { n -= 1 }; let c = Array(u.prefix(n)); u = u.dropFirst(n)
                 for down in [true, false] { let e = CGEvent(keyboardEventSource: src, virtualKey: 0, keyDown: down); e?.flags = []; if down { e?.keyboardSetUnicodeString(stringLength: c.count, unicodeString: c) }; post(e) }; gap(1) }
@@ -174,7 +312,7 @@ final class Hands {
         let m = Hands.modifierKeys.filter { f.contains($0.0) && !heldFlags.contains($0.0) }; var now = heldFlags
         for (g, k) in m { now.insert(g); let e = CGEvent(keyboardEventSource: src, virtualKey: k, keyDown: true); e?.type = .flagsChanged; e?.flags = now; post(e) }
         if !m.isEmpty { gap(1) }; body()
-        for (g, k) in m.reversed() { now.remove(g); let e = CGEvent(keyboardEventSource: src, virtualKey: k, keyDown: false); e?.type = .flagsChanged; e?.flags = now; post(e) }
+        for (g, k) in m.reversed() { now.remove(g); let e = CGEvent(keyboardEventSource: src, virtualKey: k, keyDown: false); e?.type = .flagsChanged; e?.flags = now; post(e, releasing: true) }
     }
     private func flags(_ k: [String]) -> CGEventFlags { var f: CGEventFlags = []; for x in k { if let m = Hands.modifiers[x.lowercased()] { f.insert(m) } }; return f }
     private func press(_ k: [String]) {

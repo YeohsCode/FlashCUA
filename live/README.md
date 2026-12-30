@@ -2,6 +2,8 @@
 
 Live has a Swift panel on macOS, a [Windows panel and CLI](WINDOWS.md) and a command-line client for Linux. A Rust link transports frames, microphone samples or text, and streamed actions. The [server](server.py) runs a shared [session loop](session.py) with the selected [inference backend](backends/). Live handles one active session. A new connection can replace an older connection.
 
+For local Qwen4 vision on Apple Silicon, see [MLX on macOS](MLX.md). This fork adds a Metal backend and a window-bound typed client. The accelerator profiles below describe the upstream server configurations.
+
 ## Profiles
 
 The table describes the Modal profiles. Local Qwen4 uses [ninfer on Linux](#run-locally-with-ninfer) or a [native Windows build on the RTX 3090](WINDOWS.md).

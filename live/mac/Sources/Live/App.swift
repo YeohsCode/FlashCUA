@@ -1,4 +1,5 @@
 import AppKit
+import CLiveNet
 import IOKit
 import SwiftUI
 
@@ -6,8 +7,27 @@ import SwiftUI
 /// Where the server is comes from ~/live/endpoint.json: {"relay": "host:port", "key": "..."}; serve.sh writes it.
 @MainActor final class Model: ObservableObject {
     enum State: String { case connecting = "connecting", ready = "listening", working = "working", off = "paused", lost = "no server" }
-    @Published var state = State.off { didSet { Overlay.shared.working(state == .working) } }      // paused until you press play: nothing is sent, nothing is clicked
-    var testWindow: pid_t?, testSound: String?
+    var engine: String?
+    private(set) var startedAt: Double?
+    private var endedAt: Double?
+    @Published var stopped = false
+    @Published var state = State.off {
+        didSet {
+            if testWindow == nil { Overlay.shared.working(state == .working) }
+            if state != .working, oldValue == .working { endedAt = Clock.ms() }
+        }
+    }
+    var timeLabel: String {
+        guard let startedAt else { return "Ready" }
+        let seconds = max(0, ((endedAt ?? Clock.ms()) - startedAt) / 1000)
+        let status = state == .working ? "Running" : state == .connecting ? "Connecting" :
+            (stopped || failed || state == .lost || state == .off) ? "Stopped" : "Ended"
+        return String(format: "%@ · %.1f s", status, seconds)
+    }
+    var boundApp: NSRunningApplication?, testSound: String?
+    var testWindow: pid_t? { boundApp?.processIdentifier }
+    var typedOnly = false
+    var local: LocalEndpoint?
     @Published var words = "" { didSet { fade() } }        // what was asked, or what it answers: under the pill for a while
     @Published var action = ""
     @Published var ms = ""
@@ -34,22 +54,49 @@ import SwiftUI
         fading = w; DispatchQueue.main.asyncAfter(deadline: .now() + 8, execute: w)
     }
     private var fresh = true, early: [(Data, Double)] = []     // sound from before the connection is up
+    func boundPreview() -> CGImage? { testWindow == nil ? nil : eyes.windowPreview() }
     private let eyes = Eyes(), ears = Ears(); private var hands: Hands!, session: Session?, key: StopKey?
-    private var endpoint: [String: String] { (try? JSONSerialization.jsonObject(with: Data(contentsOf: FileManager.default.homeDirectoryForCurrentUser.appending(path: "live/endpoint.json")))) as? [String: String] ?? [:] }
+    private var endpoint: [String: String] {
+        if let local { return ["relay": local.relay, "key": local.key, "asr": local.asr] }
+        return (try? JSONSerialization.jsonObject(with: Data(contentsOf: FileManager.default.homeDirectoryForCurrentUser.appending(path: "live/endpoint.json")))) as? [String: String] ?? [:]
+    }
 
     func start() {
         hands = Hands(area: { [eyes] in eyes.area }, pid: testWindow); let d = UserDefaults.standard
+        if let boundApp {
+            hands.window = { [eyes] in eyes.window }
+            hands.canPost = { !boundApp.isTerminated && WindowBinding.inBackground(boundApp.processIdentifier) }
+            let center = NSWorkspace.shared.notificationCenter
+            for name in [NSWorkspace.didActivateApplicationNotification, NSWorkspace.didTerminateApplicationNotification] {
+                center.addObserver(forName: name, object: nil, queue: .main) { [weak self] note in
+                    guard let app = note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication,
+                          app == boundApp else { return }
+                    MainActor.assumeIsolated {
+                        guard let self, self.state != .off else { return }
+                        self.toggle()
+                        self.problem = "Paused. The target left the background."
+                    }
+                }
+            }
+        }
         // the agent's own cursor and drawings (defaults: overlay, keep_pointer, lead ms, glide ms)
-        hands.keepPointer = testWindow == nil && d.object(forKey: "keep_pointer") as? Bool ?? true; hands.lead = d.object(forKey: "lead") as? Double ?? 0; Overlay.shared.glide = (d.object(forKey: "glide") as? Double ?? 120) / 1000
-        if hands.keepPointer { let h = hands!; Eyes.agent = { h.pointer } }
-        if d.object(forKey: "overlay") as? Bool ?? true { hands.show = { n, p, t in MainActor.assumeIsolated { Overlay.shared.act(n, p, t) } } }
+        if testWindow == nil {
+            hands.keepPointer = d.object(forKey: "keep_pointer") as? Bool ?? true; hands.lead = d.object(forKey: "lead") as? Double ?? 0; Overlay.shared.glide = (d.object(forKey: "glide") as? Double ?? 120) / 1000
+            if d.object(forKey: "overlay") as? Bool ?? true { hands.show = { n, p, t in MainActor.assumeIsolated { Overlay.shared.act(n, p, t) } } }
+        }
+        if testWindow != nil || hands.keepPointer { let h = hands!; Eyes.agent = { h.pointer } }
         ears.limit = UserDefaults.standard.object(forKey: "silence") as? Double ?? 200
-        if !CGPreflightScreenCaptureAccess() { CGRequestScreenCaptureAccess() }
-        if !AXIsProcessTrustedWithOptions(["AXTrustedCheckOptionPrompt": true] as CFDictionary) { problem = "Allow Live under Privacy & Security: Accessibility, then start it again" }
+        // Merely showing the paused panel must not open a system dialog.
+        if !CGPreflightScreenCaptureAccess() || !AXIsProcessTrusted() {
+            problem = "FlashCUA · Paused · Needs " + [
+                CGPreflightScreenCaptureAccess() ? nil : "Screen Recording",
+                AXIsProcessTrusted() ? nil : "Accessibility"
+            ].compactMap { $0 }.joined(separator: " and ")
+        }
         ears.onWords = { w in Task { @MainActor in if self.listening { self.words = w } } }
         ears.onSentence = { t, last, end in Task { @MainActor in if self.listening { self.say(t, at: end) } } }
         ears.local = UserDefaults.standard.string(forKey: "voice") == "mac"; ears.onPcm = { d, t in Task { @MainActor in guard self.listening else { return }; self.level = min(1, Model.loudness(d) / 5000); if let s = self.session { for (d, t) in self.early { s.audio(d, t) }; self.early = []; s.audio(d, t) } else { self.early.append((d, t)); if self.early.count > 500 { self.early.removeFirst() } } } }
-        key = StopKey { [weak self] in self?.stop() }
+        if AXIsProcessTrusted(), testWindow == nil || CGPreflightListenEventAccess() { key = StopKey { [weak self] in self?.stop() } }
         eyes.onBlind = { [weak self] in Task { @MainActor in self?.seeAgain() } }
         NotificationCenter.default.addObserver(forName: NSApplication.didChangeScreenParametersNotification, object: nil, queue: .main) { [weak self] _ in MainActor.assumeIsolated { self?.seeAgain(); if opt("shots") == nil, let p = LiveApp.panel, !NSScreen.screens.contains(where: { $0.visibleFrame.intersects(p.frame) }) { LiveApp.home() } } }
         ears.onDead = { [weak self] d in Task { @MainActor in guard let self, self.running, self.listening else { return }; self.micSays(d ? (Model.lidClosed ? "The microphone is off: the Mac's lid is closed. Open it, or choose another microphone. Typing works." : "The microphone gives no sound at all. Typing works.") : nil) } }
@@ -60,6 +107,18 @@ import SwiftUI
     /// A typed request can start screen capture while the microphone stays off.
     private func open() async {
         guard !running, state != .off else { return }
+        guard CGPreflightScreenCaptureAccess(), AXIsProcessTrusted() else {
+            if testWindow != nil || args.contains("--require-access") { /* preflight only */ }
+            else if !CGPreflightScreenCaptureAccess() { CGRequestScreenCaptureAccess() }
+            else { _ = AXIsProcessTrustedWithOptions(["AXTrustedCheckOptionPrompt": true] as CFDictionary) }
+            state = .off
+            typed = pending ?? typed
+            pending = nil
+            problem = "Allow Live in Screen Recording and Accessibility, then reopen Live"
+            return
+        }
+        if key == nil, testWindow == nil || CGPreflightListenEventAccess() { key = StopKey { [weak self] in self?.stop() } }
+        if problem.hasPrefix("FlashCUA · Paused") || problem.hasPrefix("Allow Live") || problem.hasPrefix("Could not capture") { problem = "" }
         let epoch = connectionEpoch
         running = true
         do { try await eyes.start(window: testWindow) }
@@ -67,13 +126,14 @@ import SwiftUI
             guard epoch == connectionEpoch else { return }
             shut()
             state = .off
+            typed = pending ?? typed
             pending = nil
-            problem = "Allow Live under Privacy & Security: Screen Recording, then start it again"
+            problem = testWindow == nil ? "Allow Live under Privacy & Security: Screen Recording, then start it again" : "Could not capture the target window. Check that it is visible and retry."
             return
         }
         guard running, state != .off, epoch == connectionEpoch else { return }
         if problem.hasPrefix("Allow Live under Privacy & Security: Screen Recording") { problem = "" }
-        Overlay.shared.cover(eyes.area)
+        if testWindow == nil { Overlay.shared.cover(eyes.area) }
         screenReady = true
         hear()
     }
@@ -81,10 +141,11 @@ import SwiftUI
     private static var lidClosed: Bool { let s = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("IOPMrootDomain")); defer { IOObjectRelease(s) }; return IORegistryEntryCreateCFProperty(s, "AppleClamshellState" as CFString, kCFAllocatorDefault, 0)?.takeRetainedValue() as? Bool ?? false }
     /// The microphone starts, and stops, on its own: a device that does not answer (seen: 10 s, then an error) holds up nothing else. Tried again until it works or the user pauses.
     static func allowsVoice(local: Bool, endpoint: [String: String]) -> Bool {
-        local || endpoint["asr"] != "0"
+        local ? Ears.supportsLocal : endpoint["asr"] != "0"
     }
     private func hear() {
         guard running, screenReady, listening else { return }
+        if typedOnly { mic = false; return }
         guard Model.allowsVoice(local: ears.local, endpoint: endpoint) else {
             mic = false
             micSays("The microphone is unavailable on this server. Typing works.")
@@ -105,21 +166,25 @@ import SwiftUI
     /// A display came or went (a lid, a monitor, another resolution), or the capture has ended: the picture and the place of a click no longer belong together. What is pending is dropped,
     /// and it looks afresh, until that works or the user pauses.
     private func seeAgain() {
-        guard running, screenReady else { return }; seeTurn += 1; let mine = seeTurn; hands.drop(); eyes.stop()
+        guard running, screenReady else { return }; seeTurn += 1; let mine = seeTurn
+        // Invalidate coordinates without closing an in-app menu. Stop,
+        // disconnect and user interruptions still end the editing session.
+        hands.drop(keepEditing: testWindow != nil)
+        eyes.stop()
         Task { @MainActor in
-            try? await Task.sleep(for: .milliseconds(400))                                       // (such changes come in several steps)
+            if testWindow == nil { try? await Task.sleep(for: .milliseconds(400)) }
             while running, mine == seeTurn {
                 do {
                     try await eyes.start(window: testWindow)
                     guard running, mine == seeTurn else { return }
-                    Overlay.shared.cover(eyes.area)
+                    if testWindow == nil { Overlay.shared.cover(eyes.area) }
                     if problem.hasPrefix("The screen") { problem = "" }
                     return
                 } catch {
                     guard running, mine == seeTurn else { return }
                     eyes.stop()
                     problem = "The screen cannot be seen just now, trying again."
-                    try? await Task.sleep(for: .seconds(1))
+                    try? await Task.sleep(for: .milliseconds(testWindow == nil ? 1000 : 160))
                 }
             }
         }
@@ -133,7 +198,7 @@ import SwiftUI
         running = false
         screenReady = false
         seeTurn += 1
-        Overlay.shared.reset()
+        if testWindow == nil { Overlay.shared.reset() }
         level = 0
         eyes.stop()
         deaf()
@@ -173,8 +238,13 @@ import SwiftUI
             guard let s, self.session === s else { return }
             if text != "«noop!»" { self.action = text }
             if fin {
-                self.state = ["done!", "fail!", "answer!"].contains { text.contains($0) } ? .ready : .working
-                if let e = Model.ending(text) { self.failed = e.1; self.result = e.0 }
+                if let e = Model.ending(text) {
+                    self.failed = e.1
+                    self.result = e.0
+                    self.state = .ready
+                } else if !self.stopped {
+                    self.state = .working
+                }
             }
         } }
         s.onWords = { [weak s] w in Task { @MainActor in
@@ -186,9 +256,13 @@ import SwiftUI
             guard let s, self.session === s else { return }
             self.result = ""; self.words = t; self.fresh = true; self.state = .working
         } }
-        s.onStuck = { [weak s] in Task { @MainActor in
+        s.onStuck = { [weak s] limit in Task { @MainActor in
             guard let s, self.session === s else { return }
+            self.stopped = true
             self.state = .ready
+            if let limit {
+                self.problem = "Stopped at the \(limit)-token limit. Check the window before continuing."
+            }
             self.action = "no effect, stopped: " + self.action
         } }
         s.onTurn = { [weak s] t in
@@ -211,8 +285,21 @@ import SwiftUI
     func say(_ t: String, at: Double = Clock.ms()) { guard !t.isEmpty else { return }; result = ""; words = t; session?.say(t, at: at); if session != nil { state = .working } }
     /// Typed: said at once, or as soon as it is connected (started, without the microphone, if it was paused).
     func send() {
+        if let boundApp {
+            guard !boundApp.isTerminated, WindowBinding.inBackground(boundApp.processIdentifier) else {
+                problem = "Paused. The target must be running in the background."
+                return
+            }
+            problem = ""
+        }
         let t = typed.trimmingCharacters(in: .whitespacesAndNewlines); typed = ""; guard !t.isEmpty else { return }; LiveApp.giveBackKeys()
-        if session != nil { say(t) } else { pending = t; result = ""; words = t; if state == .off { mic = false; toggle() } }
+        if state != .working && pending == nil {
+            startedAt = Clock.ms()
+            endedAt = nil
+            stopped = false
+            failed = false
+        }
+        if session != nil { say(t) } else { pending = pending.map { $0 + "\n" + t } ?? t; result = ""; words = t; if state == .off { mic = false; toggle() } }
     }
     private func mute() {
         mic = false
@@ -222,19 +309,21 @@ import SwiftUI
         micSays(nil)
     }
     func micButton() {
+        guard !typedOnly else { return }
         if state == .off { mic = true; toggle() }
         else if mic { mute() }
         else { mic = true; hear() }
     }
     func close() { if state == .off { NSApp.terminate(nil) } else { toggle() } }
     func stop() {
+        stopped = true
         // Escape is global, including while the panel is paused. Only a
         // connection failure schedules a retry and can enter .lost.
         guard state != .off else { return }
         pending = nil
         if let session { session.stop(); state = .ready }
         action = "stopped"
-        Overlay.shared.reset()
+        if testWindow == nil { Overlay.shared.reset() }
     }
     func toggle() {
         connectionEpoch += 1
@@ -279,6 +368,7 @@ struct Pill: View {
     @ObservedObject var m: Model
     var preview = false                                       // (pictures of it: as if the pointer were on it, and the field in use)
     @FocusState private var focused: Bool
+    @State private var showingWindow = false
     @State private var hover = false
     private var editing: Bool { focused || (preview && !m.typed.isEmpty) }
     private var wide: Bool { editing || !m.typed.isEmpty }
@@ -292,15 +382,27 @@ struct Pill: View {
                 HStack(alignment: m.typed.count > 44 ? .bottom : .center, spacing: 10) {
                     TextField("", text: $m.typed, prompt: Text("Control computer").foregroundStyle(.white.opacity(0.55)), axis: .vertical).textFieldStyle(.plain).font(.system(size: 14)).foregroundStyle(.white.opacity(0.92))
                         .lineLimit(1...8).focused($focused).focusEffectDisabled().onSubmit { focused = false; m.send() }
-                    Button { focused = false; m.micButton(); LiveApp.giveBackKeys() } label: {
-                        ZStack {
-                            if m.listening { Circle().fill(.white.opacity(0.16)).frame(width: 26, height: 26).scaleEffect(0.75 + m.level * 0.6) }
-                            Image(systemName: m.listening ? "mic.fill" : "mic").font(.system(size: 15, weight: .regular)).foregroundStyle(m.listening ? Color.white : Color.white.opacity(0.6))
-                        }.frame(width: 26, height: 26).contentShape(Circle())
-                    }.buttonStyle(.plain).help(m.listening ? "Stop listening" : "Talk")
-                    if working {
+                    if !m.typed.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                        Button { focused = false; m.send() } label: {
+                            Image(systemName: "arrow.up.circle.fill").font(.system(size: 24))
+                                .foregroundStyle(.white).frame(width: 26, height: 26)
+                        }.buttonStyle(.plain).accessibilityLabel("Send").help("Send (Return)")
+                    } else if m.typedOnly {
+                        Button { LiveApp.panel?.makeKey(); focused = true } label: {
+                            Image(systemName: "keyboard").font(.system(size: 15))
+                                .foregroundStyle(.white.opacity(0.7)).frame(width: 26, height: 26)
+                        }.buttonStyle(.plain).accessibilityLabel("Type a request").help("Microphone off")
+                    } else {
+                        Button { focused = false; m.micButton(); LiveApp.giveBackKeys() } label: {
+                            ZStack {
+                                if m.listening { Circle().fill(.white.opacity(0.16)).frame(width: 26, height: 26).scaleEffect(0.75 + m.level * 0.6) }
+                                Image(systemName: m.listening ? "mic.fill" : "mic").font(.system(size: 15, weight: .regular)).foregroundStyle(m.listening ? Color.white : Color.white.opacity(0.6))
+                            }.frame(width: 26, height: 26).contentShape(Circle())
+                        }.buttonStyle(.plain).help(m.listening ? "Stop listening" : "Talk")
+                    }
+                    if working || (m.typedOnly && m.state == .connecting) {
                         Button { m.stop() } label: { RoundedRectangle(cornerRadius: 2.5, style: .continuous).fill(.black).frame(width: 9, height: 9).frame(width: 26, height: 26).background(Circle().fill(.white)) }
-                            .buttonStyle(.plain).help("Stop (Esc)").transition(.scale(scale: 0.6).combined(with: .opacity))
+                            .buttonStyle(.plain).accessibilityLabel("Stop").help("Stop (Esc)").transition(.scale(scale: 0.6).combined(with: .opacity))
                     }
                 }
                 .padding(.leading, 16).padding(.trailing, working ? 7 : 10).padding(.vertical, 7).frame(width: wide ? 430 : 250).frame(minHeight: 40)
@@ -315,9 +417,51 @@ struct Pill: View {
                     }
                 }
                 .onHover { h in withAnimation(.easeOut(duration: 0.12)) { hover = h } }.help(m.ms)
+                if let engine = m.engine {
+                    TimelineView(.periodic(from: .now, by: working ? 0.25 : 1)) { _ in
+                        HStack(spacing: 7) {
+                            Circle().fill(working ? Color.green : (m.stopped || m.failed) ? Color.orange : Color.gray)
+                                .frame(width: 6, height: 6)
+                            Text(engine).fontWeight(.semibold)
+                            Text(m.timeLabel).monospacedDigit().foregroundStyle(.white.opacity(0.8))
+                            if m.testWindow != nil {
+                                Button { showingWindow.toggle() } label: {
+                                    Image(systemName: showingWindow ? "eye.slash" : "eye")
+                                        .frame(width: 24, height: 16).contentShape(Rectangle())
+                                }.buttonStyle(.plain).accessibilityLabel(showingWindow ? "Hide window" : "Show window")
+                                    .help(showingWindow ? "Hide preview" : "Preview the bound window")
+                            }
+                        }.font(.system(size: 12)).foregroundStyle(.white)
+                            .padding(.horizontal, 13).padding(.vertical, 6)
+                            .background(Capsule().fill(.black.opacity(0.8)))
+                    }
+                }
+                if showingWindow && m.testWindow != nil && m.engine != nil {
+                    TimelineView(.periodic(from: .now, by: 0.5)) { _ in
+                        Group {
+                            if let image = m.boundPreview() {
+                                Image(decorative: image, scale: 1).resizable().interpolation(.high)
+                            } else {
+                                Text("Waiting for window video").font(.system(size: 13)).foregroundStyle(.white)
+                            }
+                        }
+                        .frame(width: 544, height: 313).background(Color.black.opacity(0.86))
+                        .clipShape(RoundedRectangle(cornerRadius: 10))
+                        .overlay(RoundedRectangle(cornerRadius: 10).strokeBorder(Color.white.opacity(0.26)))
+                        .allowsHitTesting(false)
+                    }
+                }
                 if !m.result.isEmpty {
                     HStack(alignment: .firstTextBaseline, spacing: 8) {
-                        Image(systemName: m.failed ? "exclamationmark.circle.fill" : "checkmark.circle.fill").font(.system(size: 13)).foregroundStyle(m.failed ? Color.orange : Color.green)
+                        // A response can be a plan or a question. A finished turn
+                        // alone provides no evidence of a completed desktop task.
+                        if m.testWindow != nil && !m.failed {
+                            Image(systemName: "bubble.left.fill").font(.system(size: 13))
+                                .foregroundStyle(Color.secondary).accessibilityLabel("Model response")
+                        } else {
+                            Image(systemName: m.failed ? "exclamationmark.circle.fill" : "checkmark.circle.fill")
+                                .font(.system(size: 13)).foregroundStyle(m.failed ? Color.orange : Color.green)
+                        }
                         Text(m.result).font(.system(size: 13, weight: .medium)).foregroundStyle(.white.opacity(0.92)).lineLimit(14).multilineTextAlignment(.leading).textSelection(.enabled)
                             .frame(width: Pill.width(m.result, .systemFont(ofSize: 13, weight: .medium), most: 330), alignment: .leading).fixedSize(horizontal: false, vertical: true)
                         Button { m.result = "" } label: { Image(systemName: "xmark").font(.system(size: 8, weight: .bold)).foregroundStyle(.white.opacity(0.6)).frame(width: 16, height: 16).contentShape(Circle()) }
@@ -370,7 +514,33 @@ final class KeyPanel: NSPanel { override var canBecomeKey: Bool { true } }
         return p
     }
     static func run() {
-        let app = NSApplication.shared; app.setActivationPolicy(.accessory); model.testWindow = opt("window").flatMap { pid_t($0) }; model.testSound = opt("hear")
+        let app = NSApplication.shared; app.setActivationPolicy(.accessory); model.testSound = opt("hear")
+        if let path = opt("endpoint") {
+            guard let endpoint = LocalEndpoint.read(path) else { fail("Invalid or insecure local endpoint") }
+            model.local = endpoint
+            guard setenv("LIVE_LOOPBACK", "1", 1) == 0, ln_loopback() == 1 else {
+                fail("Local transport is unavailable")
+            }
+        }
+        if (opt("window") != nil || args.contains("--require-access")) && (!CGPreflightScreenCaptureAccess() || !AXIsProcessTrusted()) {
+            fail("Missing existing Screen Recording or Accessibility grant. No permission requested.")
+        }
+        if let argument = opt("window") {
+            Task { @MainActor in
+                guard let target = await WindowBinding.resolve(argument),
+                      target.activationPolicy == .regular, !target.isTerminated else {
+                    fail("Select one running GUI app by PID, or an installed app by bundle ID")
+                }
+                model.boundApp = target
+                showPanel()
+            }
+        } else { showPanel() }
+        app.run()
+    }
+    private static func showPanel() {
+        model.typedOnly = model.boundApp != nil || args.contains("--typed-only")
+        model.engine = opt("engine") ?? (model.local == nil ? nil : "MLX")
+        if model.typedOnly { model.mic = false }
         let p = makePanel(); let v = p.contentView!
         if opt("shots") == nil && !args.contains("--fuzz") { p.orderFrontRegardless() }; panel = p; model.start()
         if args.contains("--fuzz"), let w = model.testWindow, let i = (CGWindowListCopyWindowInfo([.optionAll], kCGNullWindowID) as? [[String: Any]])?.first(where: { $0[kCGWindowOwnerPID as String] as? pid_t == w && (($0[kCGWindowBounds as String] as? [String: Double])?["Width"] ?? 0) > 200 }), let r = CGRect(dictionaryRepresentation: i[kCGWindowBounds as String] as! CFDictionary) {
@@ -383,6 +553,5 @@ final class KeyPanel: NSPanel { override var canBecomeKey: Bool { true } }
                 if args.contains("--pausing"), k % 8 == 0 { model.toggle() }      // (a test of pause: off, on, off, ...)
                 print("\(k) \(model.state.rawValue) | \(model.ms) | \(model.words) | \(model.action) | \(model.problem) | \(model.seen)"); if Double(k) * 0.5 > num("seconds", 12) { exit(0) } } }
         }
-        app.run()
     }
 }

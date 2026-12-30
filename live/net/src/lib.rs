@@ -271,6 +271,9 @@ pub unsafe extern "C" fn ln_rate(l: *const Link) -> u64 { (*l).stats().rate.load
 pub unsafe extern "C" fn ln_rtt_us(l: *const Link) -> u64 { (*l).rtt().as_micros() as u64 }
 unsafe fn text<'a>(p: *const std::ffi::c_char) -> &'a str { std::ffi::CStr::from_ptr(p).to_str().unwrap_or("") }
 fn give(r: Result<Option<Link>, String>) -> *mut Link { match r { Ok(Some(l)) => Box::into_raw(Box::new(l)), Ok(None) => std::ptr::null_mut(), Err(e) => { eprintln!("livenet: {e}"); std::ptr::null_mut() } } }
+/// Allows local-only clients to reject an old build that does not constrain QUIC.
+#[no_mangle]
+pub extern "C" fn ln_loopback() -> i32 { path::loopback() as i32 }
 /// Opens the direct path to the server that waits behind `relay` ("host:port") and connects. NULL if that fails (the reason is on stderr).
 /// # Safety: a C string.
 #[no_mangle]

@@ -1,0 +1,14 @@
+# Live on Apple Silicon, CPython 3.12. Keep mlx-vlm's cache API pinned.
+mlx==0.33.0
+mlx-metal==0.33.0
+mlx-lm==0.32.2
+mlx-vlm==0.8.6
+transformers==5.27.1
+tokenizers==0.23.3
+torch==2.16.0
+torchvision==0.29.2
+xgrammar==0.2.9
+numpy==2.3.5
+pillow==13.0.0
+av==19.1.0
+aiohttp==3.14.5

@@ -20,7 +20,27 @@ final class Eyes: NSObject, SCStreamOutput, SCStreamDelegate {
     func forget() { lock.lock(); again = true; lock.unlock() }
     private var again = true, filmed: UInt16 = 0, open = false
     private(set) var came = 0                 // pictures so far
-    private(set) var area = CGRect.zero       // in global points, what the picture shows
+    private var visibleArea = CGRect.zero, bound: WindowBinding?
+    var area: CGRect { lock.withLock { visibleArea } }
+    var window: WindowBinding? { lock.withLock { open && newest != nil ? bound : nil } }
+    private var firstFrame: CheckedContinuation<Void, Error>?
+    private var visibleFrames: [CGRect] = []
+    private var previousBinding: WindowBinding?
+    private var enclosingFrame: CGRect?
+    private var projection: CGRect?
+    var version: Int { lock.withLock { captureID } }
+
+    // Called by the frame clock and just before input, including when a
+    // camera is still producing valid frames of a now-obscured old window.
+    func valid(_ version: Int, checkWindow: Bool = true) -> Bool {
+        let snapshot = lock.withLock { (open && version == captureID && (bound == nil || newest != nil), bound) }
+        guard snapshot.0 else { return false }
+        if checkWindow, let window = snapshot.1, !window.current {
+            blind(ifCurrent: version)
+            return false
+        }
+        return lock.withLock { open && version == captureID && (bound == nil || newest != nil) }
+    }
 
     // A pause or display change can arrive while either ScreenCaptureKit call
     // is suspended. Only the current start may publish a frame or its geometry.
@@ -30,11 +50,16 @@ final class Eyes: NSObject, SCStreamOutput, SCStreamDelegate {
         captureID += 1
         return captureID
     }
-    private func install(_ source: SCStream, in frame: CGRect, for id: Int) -> Bool {
+    private func install(_ source: SCStream, in frame: CGRect, window: WindowBinding?, frames: [CGRect], parent: CGRect?, for id: Int) -> Bool {
         lock.lock(); defer { lock.unlock() }
         guard id == captureID else { return false }
         stream = source
-        area = frame
+        visibleArea = frame
+        bound = window
+        visibleFrames = frames
+        enclosingFrame = parent
+        projection = nil
+        newest = nil
         open = true
         return true
     }
@@ -42,52 +67,176 @@ final class Eyes: NSObject, SCStreamOutput, SCStreamDelegate {
         lock.lock(); defer { lock.unlock() }
         return stream === source
     }
+    // WindowServer lists windows front to back. A hidden helper can be
+    // larger than every document. Never fall back to the user's display.
+    static func windowID(for pid: pid_t, ordered: [CGWindowID], candidates: [(id: CGWindowID, owner: pid_t?, visible: Bool, frame: CGRect)]) -> CGWindowID? {
+        let eligible = Set(candidates.filter {
+            $0.owner == pid && $0.visible && $0.frame.width > 200 && $0.frame.height > 40
+        }.map(\.id))
+        return ordered.first(where: eligible.contains)
+    }
     func start(window pid: pid_t?) async throws {
         let id = begin()
         let frame: CGRect
-        let c = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: false); let filter: SCContentFilter
+        var binding: WindowBinding?
+        var frames = [CGRect]()
+        var parent: CGRect?
+        let c = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: pid != nil); let filter: SCContentFilter
         if let pid {
-            guard let win = c.windows.filter({ $0.owningApplication?.processID == pid && $0.frame.width > 200 }).max(by: { $0.frame.width < $1.frame.width }) else { throw NSError(domain: "no window of that process", code: 1) }
-            filter = SCContentFilter(desktopIndependentWindow: win); frame = win.frame
+            let windows = WindowBinding.visible(pid)
+            frames = windows.map(\.frame)
+            let order = windows.map(\.id)
+            let candidates = c.windows.map { ($0.windowID, $0.owningApplication?.processID, $0.isOnScreen, $0.frame) }
+            guard let chosen = Eyes.windowID(for: pid, ordered: order, candidates: candidates),
+                  let first = windows.first, first.id == chosen,
+                  let win = c.windows.first(where: { $0.windowID == chosen }) else {
+                throw NSError(domain: "No visible target window", code: 1)
+            }
+            binding = first
+            // Several equally sized documents may lie beneath a sheet.
+            // Trust the previous stream only if it still occupies the
+            // immediately adjacent position with the same PID and bounds.
+            if let behind = windows.dropFirst().first,
+               behind == lock.withLock({ previousBinding }) { parent = behind.frame }
+            filter = SCContentFilter(desktopIndependentWindow: win); frame = first.frame
         } else {
             let main = CGMainDisplayID(); guard let d = c.displays.first(where: { $0.displayID == main }) ?? c.displays.first else { throw NSError(domain: "no display", code: 1) }
             filter = SCContentFilter(display: d, excludingApplications: c.applications.filter { $0.processID == getpid() }, exceptingWindows: []); frame = d.frame
         }
         let s = SCStreamConfiguration(); s.width = Eyes.w; s.height = Eyes.h; s.scalesToFit = true; s.preservesAspectRatio = false; s.pixelFormat = kCVPixelFormatType_32BGRA; s.colorSpaceName = CGColorSpace.sRGB
         s.minimumFrameInterval = CMTime(value: 1, timescale: CMTimeScale(fps)); s.queueDepth = 4; s.showsCursor = Eyes.agent == nil; s.ignoreShadowsSingleWindow = true; s.capturesAudio = false
+        if pid != nil { s.showsCursor = false; s.includeChildWindows = true }
         let st = SCStream(filter: filter, configuration: s, delegate: self)
         try st.addStreamOutput(self, type: .screen, sampleHandlerQueue: q)
-        guard install(st, in: frame, for: id) else { throw CancellationError() }
-        try await st.startCapture()
-        if !current(st) {
-            st.stopCapture { _ in }
+        guard install(st, in: frame, window: binding, frames: frames, parent: parent, for: id) else { throw CancellationError() }
+        if pid == nil { try await st.startCapture() }
+        else {
+            // A transient window may disappear between enumeration and capture.
+            // Starting a stream does not guarantee a usable frame. Keep the
+            // panel's existing retry loop alive until we have one.
+            try await withCheckedThrowingContinuation { (ready: CheckedContinuation<Void, Error>) in
+                let installed = lock.withLock {
+                    guard open, captureID == id, stream === st else { return false }
+                    firstFrame = ready
+                    return true
+                }
+                guard installed else { ready.resume(throwing: CancellationError()); return }
+                let timeout = DispatchWorkItem { [weak self] in
+                    self?.blind(ifCurrent: id, waitingOnly: true)
+                }
+                q.asyncAfter(deadline: .now() + 2, execute: timeout)
+                st.startCapture { [weak self] error in
+                    if let error { self?.blind(ifCurrent: id, reason: error) }
+                }
+            }
+        }
+        if !current(st) || !valid(id, checkWindow: false) {
+            try? await st.stopCapture()
             throw CancellationError()
         }
     }
     func stream(_ s: SCStream, didOutputSampleBuffer b: CMSampleBuffer, of t: SCStreamOutputType) {
-        guard t == .screen, let a = (CMSampleBufferGetSampleAttachmentsArray(b, createIfNecessary: false) as? [[SCStreamFrameInfo: Any]])?.first, let st = a[.status] as? Int, st == SCFrameStatus.complete.rawValue, let p = b.imageBuffer else { return }
-        let at = (a[.displayTime] as? UInt64).map { Clock.ms($0) } ?? Clock.ms(); lock.lock(); if open, s === stream { newest = p; shownAt = at; came += 1 }; lock.unlock()
+        guard t == .screen, let a = (CMSampleBufferGetSampleAttachmentsArray(b, createIfNecessary: false) as? [[SCStreamFrameInfo: Any]])?.first,
+              let status = a[.status] as? Int, let st = SCFrameStatus(rawValue: status) else { return }
+        switch st {
+        case .blank, .suspended, .stopped:
+            if lock.withLock({ bound != nil }) { blind(source: s) }
+            return
+        case .complete: break
+        default: return // Idle windows can keep their last valid image.
+        }
+        guard let p = b.imageBuffer else { return }
+        let at = (a[.displayTime] as? UInt64).map { Clock.ms($0) } ?? Clock.ms()
+        lock.lock()
+        guard open, s === stream else { lock.unlock(); return }
+        if let bound {
+            guard let rect = a[.contentRect] as? NSDictionary, let content = CGRect(dictionaryRepresentation: rect),
+                  let scale = a[.contentScale] as? NSNumber, let display = a[.scaleFactor] as? NSNumber,
+                  let crop = WindowProjection.crop(active: bound.frame, visible: visibleFrames,
+                      content: content, contentScale: CGFloat(scale.doubleValue), displayScale: CGFloat(display.doubleValue),
+                      pixels: CGSize(width: CVPixelBufferGetWidth(p), height: CVPixelBufferGetHeight(p)),
+                      preceding: enclosingFrame), projection == nil || projection == crop else {
+                newest = nil
+                lock.unlock()
+                blind(source: s)
+                return
+            }
+            projection = crop
+        }
+        newest = p
+        shownAt = at
+        came += 1
+        let ready = firstFrame
+        firstFrame = nil
+        lock.unlock()
+        ready?.resume()
     }
-    func stream(_ s: SCStream, didStopWithError e: Error) { FileHandle.standardError.write("capture stopped: \(e)\n".data(using: .utf8)!); if current(s) { blind() } }
+    func stream(_ s: SCStream, didStopWithError e: Error) { blind(source: s, reason: e) }
     /// The system has ended the capture (a display has gone, the screen is locked). The last picture is not the screen any more: none is sent, so nothing is clicked either.
-    func blind() { lock.lock(); let was = open; newest = nil; again = true; lock.unlock(); if was { onBlind?() } }
+    func blind(ifCurrent version: Int? = nil, source: SCStream? = nil, waitingOnly: Bool = false, reason: Error? = nil) {
+        var pending: CheckedContinuation<Void, Error>?
+        let notify = lock.withLock {
+            guard open, version == nil || version == captureID, source == nil || source === stream,
+                  !waitingOnly || firstFrame != nil else { return false }
+            open = false
+            newest = nil
+            again = true
+            pending = firstFrame
+            firstFrame = nil
+            return true
+        }
+        guard notify else { return }
+        if let reason { FileHandle.standardError.write(Data("capture stopped: \((reason as NSError).code)\n".utf8)) }
+        if waitingOnly { FileHandle.standardError.write(Data("Timed out waiting for the first usable window frame.\n".utf8)) }
+        // A failure during start belongs to the awaiting caller. Once live,
+        // notify the panel instead. Never start two retries for one loss.
+        if let pending { pending.resume(throwing: reason ?? CancellationError()) }
+        else { onBlind?() }
+    }
     var onBlind: (() -> Void)?
     /// Nothing is captured any more; `start` begins afresh.
     func stop() {
         lock.lock()
         captureID += 1
+        let pending = firstFrame
+        firstFrame = nil
         let previous = stream
         stream = nil
+        if let bound, newest != nil || projection != nil { previousBinding = bound }
+        bound = nil
         open = false
         newest = nil
         again = true
         lock.unlock()
+        pending?.resume(throwing: CancellationError())
         previous?.stopCapture { _ in }
+    }
+
+    // Read only the bound window surface. The panel never requests a
+    // separate display capture or keeps frames on disk.
+    private lazy var previewContext = CIContext(options: [.cacheIntermediates: false])
+    @MainActor func windowPreview() -> CGImage? {
+        let (raw, crop, id, usable) = lock.withLock { (newest, projection, captureID, open && bound != nil) }
+        guard usable, let raw, let crop,
+              let projected = WindowProjection.project(raw, crop: crop) else { return nil }
+        let image = CIImage(cvPixelBuffer: projected)
+        let pixels = previewContext.createCGImage(image, from: image.extent)
+        return valid(id, checkWindow: false) ? pixels : nil
     }
 
     /// What to send: nil before the first picture; `whole`: not a difference; an empty payload: nothing changed. `shown`: when the picture was on the screen.
     func look(rate: () -> Double = { 1e9 }) -> (payload: Data, whole: Bool, shown: Double, tiles: Int)? {
-        lock.lock(); let p = newest, at = shownAt, fresh = again; if p != nil { again = false }; lock.unlock(); guard let p else { return nil }; if fresh { have = false; alone = true }
+        lock.lock()
+        let raw = newest, crop = projection, at = shownAt, fresh = again, id = captureID
+        if raw != nil { again = false }
+        lock.unlock()
+        guard let raw else { return nil }
+        let p: CVPixelBuffer
+        if let crop {
+            guard let converted = WindowProjection.project(raw, crop: crop) else { blind(ifCurrent: id); return nil }
+            p = converted
+        } else { p = raw }
+        if fresh { have = false; alone = true }
         keep(p)
         CVPixelBufferLockBaseAddress(p, .readOnly); defer { CVPixelBufferUnlockBaseAddress(p, .readOnly) }
         let (w, h, t) = (Eyes.w, Eyes.h, Eyes.tile), tw = w / t, th = h / t, stride = CVPixelBufferGetBytesPerRow(p); let src = CVPixelBufferGetBaseAddress(p)!.assumingMemoryBound(to: UInt8.self)

@@ -7,8 +7,21 @@ use std::net::{SocketAddr, TcpListener, TcpStream, ToSocketAddrs, UdpSocket};
 use std::time::{Duration, Instant};
 const STUN: [&str; 2] = ["stun.l.google.com:19302", "stun.cloudflare.com:3478"];
 
+// The relay and QUIC sockets are separate. Local-only inference must
+// constrain both ends, including address discovery and peer candidates.
+pub fn loopback() -> bool { std::env::var("LIVE_LOOPBACK").as_deref() == Ok("1") }
+fn relay_addr(relay: &str) -> Result<SocketAddr, String> {
+    if loopback() {
+        return relay.parse::<SocketAddr>().ok()
+            .filter(|a| a.ip() == std::net::Ipv4Addr::LOCALHOST)
+            .ok_or_else(|| "expected 127.0.0.1:port in loopback mode".to_string());
+    }
+    relay.to_socket_addrs().map_err(|e| e.to_string())?.next().ok_or("unknown relay".into())
+}
+
 /// Our address as the outside sees it, from each server that answers.
 pub fn outside(u: &UdpSocket) -> Vec<SocketAddr> {
+    if loopback() { return Vec::new(); }
     let mut out = vec![]; let mut ids = vec![];
     for (i, s) in STUN.iter().enumerate() {
         let Some(a) = s.to_socket_addrs().ok().and_then(|mut x| x.find(|a| a.is_ipv4())) else { continue };
@@ -26,23 +39,33 @@ pub fn outside(u: &UdpSocket) -> Vec<SocketAddr> {
 }
 fn ttl(u: &UdpSocket, v: u32) { let _ = u.set_ttl(v); }
 fn line(r: &mut impl BufRead) -> Result<String, String> { let mut s = String::new(); match r.read_line(&mut s) { Ok(0) => Err("the other side hung up".into()), Ok(_) => Ok(s.trim().into()), Err(e) => Err(e.to_string()) } }
-fn addrs(s: &str) -> Vec<SocketAddr> { s.split_whitespace().skip(1).filter_map(|x| x.parse().ok()).collect() }
+fn addrs(s: &str) -> Vec<SocketAddr> {
+    let local = loopback();
+    s.split_whitespace().skip(1).filter_map(|x| x.parse::<SocketAddr>().ok())
+        .filter(|a| !local || a.ip() == std::net::Ipv4Addr::LOCALHOST).collect()
+}
 fn join(v: &[SocketAddr]) -> String { v.iter().map(|a| a.to_string()).collect::<Vec<_>>().join(" ") }
 /// Keeps strangers who find the relay's port from taking the session; checked once, when meeting.
 fn key() -> String { std::env::var("LIVE_KEY").unwrap_or_default() }
-fn udp() -> Result<UdpSocket, String> { UdpSocket::bind("0.0.0.0:0").map_err(|e| e.to_string()) }
+fn udp() -> Result<UdpSocket, String> {
+    UdpSocket::bind(if loopback() { "127.0.0.1:0" } else { "0.0.0.0:0" }).map_err(|e| e.to_string())
+}
 
 /// On one machine or one private network the inside address is the one to use. Only the client can tell: the relay reaches the server from a private address too.
 fn near_by(t: &TcpStream, u: &UdpSocket) -> Option<SocketAddr> { match t.peer_addr().ok()?.ip() { std::net::IpAddr::V4(a) if a.is_loopback() || a.is_private() => Some(SocketAddr::new(t.local_addr().ok()?.ip(), u.local_addr().ok()?.port())), _ => None } }
 
 /// How to open, per attempt. `None`: the server sends first, which opens its NAT (the packets are dropped at ours), and we start a little later.
 /// `Some(reach)`: we first open our own NATs with packets that travel only so many hops.
-fn ways() -> Vec<Option<std::ops::RangeInclusive<u32>>> { let w = vec![None, Some(2..=8), None, Some(2..=4), Some(4..=12)]; match std::env::var("LIVE_WAY").ok().and_then(|x| x.parse::<usize>().ok()) { Some(i) => vec![w[i].clone(); WAYS], None => w } }
+fn ways() -> Vec<Option<std::ops::RangeInclusive<u32>>> {
+    if loopback() { return vec![None; WAYS]; }
+    let w = vec![None, Some(2..=8), None, Some(2..=4), Some(4..=12)];
+    match std::env::var("LIVE_WAY").ok().and_then(|x| x.parse::<usize>().ok()) { Some(i) => vec![w[i].clone(); WAYS], None => w }
+}
 const WAYS: usize = 5;
 
 /// Client: meet the server behind `relay` ("host:port") and open the path. -> (relay connection, socket, the server's address)
 fn meet(relay: &str, what: &str) -> Result<(BufReader<TcpStream>, UdpSocket, SocketAddr), String> {
-    let a = relay.to_socket_addrs().map_err(|e| e.to_string())?.next().ok_or("unknown relay")?; let t = TcpStream::connect_timeout(&a, Duration::from_secs(10)).map_err(|e| e.to_string())?;
+    let t = TcpStream::connect_timeout(&relay_addr(relay)?, Duration::from_secs(10)).map_err(|e| e.to_string())?;
     t.set_nodelay(true).ok(); t.set_read_timeout(Some(Duration::from_secs(15))).ok(); let mut w = t.try_clone().map_err(|e| e.to_string())?; let mut r = BufReader::new(t);
     let near = near_by(&w, &udp()?).is_some(); writeln!(w, "{what}:{}{}", key(), if near { " near" } else { "" }).map_err(|e| e.to_string())?; let mut seen = vec![];
     for way in ways() {
@@ -70,7 +93,9 @@ pub struct Listener(std::sync::Mutex<std::sync::mpsc::Receiver<Link>>);
 impl Listener {
     /// On every address, or only on the one in LIVE_BIND.
     pub fn new(port: u16, o: Opts) -> Result<Self, String> {
-        let l = TcpListener::bind((std::env::var("LIVE_BIND").as_deref().unwrap_or("0.0.0.0"), port)).map_err(|e| e.to_string())?; let (tx, rx) = std::sync::mpsc::channel(); let open = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let bind = std::env::var("LIVE_BIND");
+        let host = if loopback() { "127.0.0.1" } else { bind.as_deref().unwrap_or("0.0.0.0") };
+        let l = TcpListener::bind((host, port)).map_err(|e| e.to_string())?; let (tx, rx) = std::sync::mpsc::channel(); let open = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
         std::thread::spawn(move || for t in l.incoming() {
             let Ok(t) = t else { std::thread::sleep(Duration::from_millis(20)); continue }; use std::sync::atomic::Ordering::SeqCst;
             if open.fetch_add(1, SeqCst) >= 64 { open.fetch_sub(1, SeqCst); continue }

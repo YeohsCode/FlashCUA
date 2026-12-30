@@ -10,6 +10,18 @@ func num(_ n: String, _ d: Double) -> Double { opt(n).flatMap(Double.init) ?? d 
 func fail(_ s: String) -> Never { FileHandle.standardError.write((s + "\n").data(using: .utf8)!); exit(1) }
 func save(_ log: [[String: Any]], _ path: String) { if let d = try? JSONSerialization.data(withJSONObject: log) { try? d.write(to: URL(fileURLWithPath: path)) } }
 
+// The development preview is deliberately limited to the background panel.
+// An incomplete invocation must never enter a full-desktop or test mode.
+if mode == "access" {
+    print("screen=\(CGPreflightScreenCaptureAccess()) accessibility=\(AXIsProcessTrusted())")
+    exit(0)
+}
+if Bundle.main.bundleIdentifier == "dev.openlive.mac.preview" || opt("endpoint") != nil {
+    guard mode == "app", opt("window") != nil, opt("endpoint") != nil,
+          opt("relay") == nil, opt("hear") == nil, opt("shots") == nil, !args.contains("--fuzz") else {
+        fail("Expected app --window <PID or bundle ID> --endpoint <absolute path>")
+    }
+}
 nonisolated(unsafe) var finished: Double?
 if !args.contains("--as-before") { MainActor.assumeIsolated { Hands.readLayout() } }
 Eyes.use(opt("size") ?? UserDefaults.standard.string(forKey: "size")); Session.every = num("tick", UserDefaults.standard.object(forKey: "tick") as? Double ?? 100)

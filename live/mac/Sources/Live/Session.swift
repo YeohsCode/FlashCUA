@@ -28,11 +28,15 @@ final class Session {
     var rtt: Double { gate.use(0) { Double(ln_rtt_us(link)) / 1e3 } }
     private func send(_ k: UInt32, _ d: Data) { gate.use(()) { _ = d.withUnsafeBytes { ln_send(link, k, $0.bindMemory(to: UInt8.self).baseAddress ?? UnsafePointer(bitPattern: 1)!, UInt64(d.count)) } } }
     func ctrl(_ o: [String: Any]) { if let d = try? JSONSerialization.data(withJSONObject: o) { send(Kind.ctrl, d) } }
-    func say(_ text: String, at: Double = Clock.ms(), after: Double? = nil) { var t = at; send(Kind.say, Data(bytes: &t, count: 8) + Data(text.utf8)); note(["said": text, "at": at, "lastSound": after ?? at]) }
+    func say(_ text: String, at: Double = Clock.ms(), after: Double? = nil) {
+        if hands.window != nil { lock.withLock { windowFrames.interrupt() }; hands.drop() }
+        var t = at; send(Kind.say, Data(bytes: &t, count: 8) + Data(text.utf8)); note(["said": text, "at": at, "lastSound": after ?? at]) }
+    private var windowFrames = WindowFrames()
+    private var lastWindowCheck = 0.0
     private var pieces: UInt32 = 0
     func audio(_ pcm: Data, _ at: Double) { var n = pieces, t = at; pieces += 1; send(Kind.audio, Data(bytes: &n, count: 4) + Data(bytes: &t, count: 8) + pcm) }
     var loseNext = false                       // for a test: the next H.265 picture never leaves
-    var onStuck: (() -> Void)?, onWords: ((String) -> Void)?, onHeard: ((String) -> Void)?
+    var onStuck: ((Int?) -> Void)?, onWords: ((String) -> Void)?, onHeard: ((String) -> Void)?
     private func note(_ r: [String: Any]) { lock.lock(); log.append(r); lock.unlock() }
 
     func start() {
@@ -47,9 +51,19 @@ final class Session {
         // A completion during look() belongs to a subsequent frame, even
         // when encoding takes longer than the action itself.
         let acted = lock.withLock { self.acted }
-        let t = Clock.ms(); guard let f = eyes.look(rate: rate) else { return }
+        let t = Clock.ms(), version = eyes.version
+        if hands.window != nil {
+            let inspect = t - lastWindowCheck >= 175
+            if inspect { lastWindowCheck = t }
+            guard eyes.valid(version, checkWindow: inspect) else { return }
+        }
+        guard let f = eyes.look(rate: rate) else { return }
+        if hands.window != nil {
+            guard eyes.valid(version, checkWindow: false) else { return }
+            lock.withLock { windowFrames.sent(n, version: version) }
+        }
         if f.payload.isEmpty && acted == sentActed && t - sentT < 95 { return }; sentT = t; sentActed = acted
-        var d = Data(capacity: 32 + f.payload.count); func put<T>(_ v: T) { var v = v; d.append(Data(bytes: &v, count: MemoryLayout<T>.size)) }
+        var d = Data(capacity: 32 + f.payload.count); func put<T>(_ v: T) { withUnsafeBytes(of: v) { d.append(contentsOf: $0) } }
         put(n); put(t); put(f.whole ? UInt32.max : last); put(UInt16(Eyes.w)); put(UInt16(Eyes.h)); put(acted); let c = eyes.pointer(); put(c?.0 ?? UInt16.max); put(c?.1 ?? UInt16.max); d.append(f.payload); if loseNext, f.payload.starts(with: Data("H265".utf8)) { loseNext = false; note(["lost on purpose": n]) } else { send(Kind.frame, d) }
         lock.lock(); sentAt[n] = t; sentAt[n &- 600] = nil; lock.unlock(); note(["frame": n, "t": t, "acted": acted, "shown": f.shown, "ready": Clock.ms(), "bytes": f.payload.count, "tiles": f.tiles, "film": f.payload.starts(with: Data("H265".utf8))]); last = n; n += 1
         if n % 20 == 0 { ctrl(["ping": t]) }
@@ -59,38 +73,84 @@ final class Session {
         defer { buf.deallocate() }
         var i = LnInfo()
         while !closed {
-            let r = gate.use(-1) { ln_recv(link, buf, UInt64(cap), 20_000, &i) }; if r == -1 { let mine = closed; closed = true; timer?.cancel(); if !mine { onClosed?() }; return }; if r != 1 || closed { continue }
+            let r = gate.use(-1) { ln_recv(link, buf, UInt64(cap), 20_000, &i) }; if r == -1 { let mine = closed; closed = true; timer?.cancel(); if !mine { if hands.pid != nil { hands.drop() }; onClosed?() }; return }; if r != 1 || closed { continue }
             let t = Clock.ms(), d = Data(bytes: buf, count: Int(i.len))
             if i.kind == Kind.tokens { tokens(d, t) } else if let o = (try? JSONSerialization.jsonObject(with: d)) as? [String: Any] {
                 if let p = o["pong"] as? Double, let at = o["at"] as? Double { if t - p < bestRtt { bestRtt = t - p; offset = at - (t + p) / 2; ctrl(["clock": Date().timeIntervalSince1970 * 1000 - Clock.ms(), "offset": offset, "rtt": bestRtt]) } }      // (for the server's log: wall clock = ours + clock, the server's = ours + offset)
                 else if let w = o["words"] as? String { onWords?(w) } else if let x = o["heard"] as? String { note(["said": x, "at": o["end"] ?? t, "lastSound": o["last"] ?? t]); onHeard?(x) }
                 else if let u = o["units"] as? [Double], u.count == 2 { hands.units = (u[0], u[1]) }
                 else if o["resync"] != nil { note(["resync": t]); eyes.forget() }
-                else if o["stuck"] != nil { note(["stuck": t]); onStuck?() }
+                else if o["stuck"] != nil { if hands.pid != nil { hands.drop() }; note(["stuck": t]); onStuck?(o["token_limit"] as? Int) }
                 else if let turn = o["turn"] as? [String: Any] { note(["turn": turn]); onTurn?(turn) } else { note(o) }
             }
         }
     }
     private func tokens(_ d: Data, _ t: Double) {
         func u32(_ i: Int) -> UInt32 { UInt32(d[i]) | UInt32(d[i + 1]) << 8 | UInt32(d[i + 2]) << 16 | UInt32(d[i + 3]) << 24 }
+        guard let count = d.first else { return }
         var i = 1
-        for _ in 0..<Int(d[0]) {
-            let n = u32(i), frame = u32(i + 4), fin = d[i + 8] != 0, len = Int(d[i + 9]) | Int(d[i + 10]) << 8; let text = String(decoding: d[i + 11..<i + 11 + len], as: UTF8.self); i += 11 + len
+        for _ in 0..<Int(count) {
+            guard i + 11 <= d.count else { return }
+            let n = u32(i), frame = u32(i + 4), fin = d[i + 8] != 0
+            let len = Int(d[i + 9]) | Int(d[i + 10]) << 8
+            guard i + 11 + len <= d.count else { return }
+            let text = String(decoding: d[i + 11..<i + 11 + len], as: UTF8.self)
+            i += 11 + len
             guard n >= order else { continue }
-            lock.lock(); let had = acts[n], sent = sentAt[frame] ?? 0; lock.unlock()                // (the hands' thread changes acts when a step is done: never read it without the lock)
+            let (had, sent, version) = lock.withLock { (acts[n], sentAt[frame] ?? 0, windowFrames.observe(n, frame: frame)) }
             var a = had ?? { var a = Act(); a.rec = ["n": n, "frame": frame, "first": t, "t": sent, "steps": [[String: Any]]()]; return a }()
             if text.count > a.used {
                 let steps = a.reader.feed(text.dropFirst(a.used)); a.used = text.count
-                for s in steps { if a.bad { continue }; if let e = Hands.problem(s) { a.bad = true /* what follows builds on it */; ctrl(["error": e, "act": Int(n)]); note(["error": e, "of": Int(n)]); continue }; hands.run(s) { done in self.ctrl(["did": Int(n), "got": t, "done": done]); self.lock.lock(); if var r = self.acts[n]?.rec["steps"] as? [[String: Any]] { r.append(["step": "\(s)", "got": t, "done": done]); self.acts[n]?.rec["steps"] = r }; self.lock.unlock() } }
+                for s in steps {
+                    if a.bad { continue }
+                    if let e = Hands.problem(s) ?? (hands.window == nil ? nil :
+                        WindowInput.problem(s, units: hands.units)) {
+                        a.bad = true
+                        var error: [String: Any] = ["error": e, "act": Int(n)]
+                        if hands.window != nil { error["did"] = Int(n); error["done"] = Clock.ms() }
+                        ctrl(error)
+                        note(["error": e, "of": Int(n)])
+                        continue
+                    }
+                    hands.run(s, valid: {
+                        if self.hands.window == nil { return true }
+                        guard let version, self.eyes.valid(version) else { return false }
+                        return self.lock.withLock { self.windowFrames.version(n, frame: frame) == version }
+                    }, refused: {
+                        guard self.hands.window != nil else { return }
+                        self.ctrl(["error": "window changed", "act": Int(n), "did": Int(n), "done": Clock.ms()])
+                    }) { done in
+                        self.ctrl(["did": Int(n), "got": t, "done": done])
+                        self.lock.withLock {
+                            if var r = self.acts[n]?.rec["steps"] as? [[String: Any]] {
+                                r.append(["step": "\(s)", "got": t, "done": done])
+                                self.acts[n]?.rec["steps"] = r
+                            }
+                        }
+                    }
+                }
                 a.rec["text"] = text
             }
-            if text.count > (had?.used ?? 0) || (fin && !a.final) { onAction?(n, text, fin) }
+            if (hands.window == nil || version != nil) && (text.count > (had?.used ?? 0) || (fin && !a.final)) {
+                onAction?(n, text, fin)
+            }
             if fin && !a.final { a.final = true; a.rec["last"] = t }
             lock.lock(); let kept = acts[n]?.rec["steps"]; if let kept { a.rec["steps"] = kept }; acts[n] = a; lock.unlock()
         }
-        while true { lock.lock(); let next = acts[order]; lock.unlock(); guard let a = next, a.final else { break }; let k = order; order += 1; hands.run(.event("noop", [], [])) { done in self.lock.lock(); self.acted = k; var r = self.acts.removeValue(forKey: k)?.rec ?? a.rec; r["done"] = done; self.log.append(["act": r]); self.lock.unlock() } }
+        while let a = lock.withLock({ acts[order] }), a.final {
+            let k = order
+            order += 1
+            hands.afterInputs { done in
+                self.lock.withLock {
+                    self.acted = k
+                    var record = self.acts.removeValue(forKey: k)?.rec ?? a.rec
+                    record["done"] = done
+                    self.log.append(["act": record])
+                }
+            }
+        }
     }
-    func stop() { hands.drop(); ctrl(["stop": true]); note(["stopped": Clock.ms()]) }
+    func stop() { lock.withLock { windowFrames.interrupt(stop: true) }; hands.drop(); ctrl(["stop": true]); note(["stopped": Clock.ms()]) }
     // Detach synchronously before another session can start using the same hands.
     // A superseded connection that never started owns only the link.
     func close(inBackground: Bool = false) {

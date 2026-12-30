@@ -54,7 +54,7 @@ final class PanelTests: XCTestCase {
     func testVoiceRequiresServerOrLocalRecognition() async {
         await MainActor.run {
             XCTAssertFalse(Model.allowsVoice(local: false, endpoint: ["asr": "0"]))
-            XCTAssertTrue(Model.allowsVoice(local: true, endpoint: ["asr": "0"]))
+            XCTAssertEqual(Model.allowsVoice(local: true, endpoint: ["asr": "0"]), Ears.supportsLocal)
             XCTAssertTrue(Model.allowsVoice(local: false, endpoint: ["asr": "1"]))
             XCTAssertTrue(Model.allowsVoice(local: false, endpoint: [:])) // old servers
         }

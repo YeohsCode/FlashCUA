@@ -8,6 +8,7 @@ import mmap
 import os
 import re
 import sys
+import tempfile
 import unittest
 from pathlib import Path
 from unittest.mock import patch
@@ -25,6 +26,14 @@ from frame_codec import delta_frame
 
 W, H = 1280, 736
 IMAGE_PAD = "<|image_pad|>"
+
+
+def setUpModule():
+    # The fake server and client need the same directory for their mmap files.
+    # macOS has no /dev/shm. Keep the Linux and Windows paths under test.
+    if sys.platform == "darwin":
+        path = unittest.enterModuleContext(tempfile.TemporaryDirectory())
+        unittest.enterModuleContext(patch.object(ninfer, "SHARED_MEMORY", Path(path)))
 
 
 class Link:
@@ -599,6 +608,9 @@ class ClientTest(unittest.IsolatedAsyncioTestCase):
         self.ninfer.delay = 5
         turn = asyncio.create_task(self.session().turn(screenshot(1)))
         while not self.ninfer.requests:
+            if turn.done():
+                await turn
+                self.fail("Turn ended without a request")
             await asyncio.sleep(.01)
         self.assertEqual(len(files()), 1)
         turn.cancel()

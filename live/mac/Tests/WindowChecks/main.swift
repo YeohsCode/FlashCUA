@@ -1,0 +1,168 @@
+// Offline checks for Command Line Tools without XCTest. No window, network,
+// UI event, permission prompt, real credential or screenshot is used.
+// swift build
+// swiftc -target "$(uname -m)-apple-macosx15.2" -I .build/debug/Modules -I .build/debug/CLiveNet.build \
+//     -Xlinker -filelist -Xlinker .build/debug/Live.product/Objects.LinkFileList \
+//     Tests/WindowChecks/main.swift ../net/target/release/liblivenet.a -lz -o .build/window-checks
+// .build/window-checks
+@testable import Live
+import CLiveNet
+import Foundation
+import CoreGraphics
+import CoreVideo
+
+let parent = CGRect(x: 100, y: 341, width: 1600, height: 900)
+let sheet = CGRect(x: 470, y: 567, width: 860, height: 448)
+let video = CGSize(width: 1280, height: 736)
+let content = CGRect(x: 0, y: 0, width: 1280.000019, height: 720.000010)
+let candidates: [(id: CGWindowID, owner: pid_t?, visible: Bool, frame: CGRect)] = [
+    (1, 9, true, parent), (2, 10, false, parent), (3, 10, true, sheet), (4, 10, true, parent)
+]
+precondition(Eyes.windowID(for: 10, ordered: [1, 2, 3, 4], candidates: candidates) == 3)
+precondition(Eyes.windowID(for: 10, ordered: [2, 4, 3], candidates: candidates) == 4)
+precondition(Eyes.windowID(for: 10, ordered: [1, 2], candidates: candidates) == nil)
+func region(_ active: CGRect, _ windows: [CGRect], scale: CGFloat = 0.8000000119) -> CGRect? {
+    WindowProjection.crop(active: active, visible: windows, content: content, contentScale: scale, displayScale: 1, pixels: video)
+}
+precondition(region(parent, [parent]) == CGRect(x: 0, y: 0, width: 1280, height: 720))
+precondition(region(sheet, [sheet,parent]) == CGRect(x: 296, y: 181, width: 688, height: 358))
+precondition(region(sheet, [sheet]) == nil)
+precondition(region(sheet, [sheet, parent, parent.offsetBy(dx: 25, dy: 0)]) == nil)
+let other = parent.offsetBy(dx: 25, dy: 0)
+func adjacent(_ recent: CGRect?) -> CGRect? {
+    WindowProjection.crop(active: sheet, visible: [sheet,parent,other], content: content,
+        contentScale: 0.8, displayScale: 1, pixels: video, preceding: recent)
+}
+precondition(adjacent(parent) == region(sheet, [sheet,parent]))
+precondition(adjacent(other) == nil && adjacent(nil) == nil)
+precondition(region(sheet, [parent], scale: .nan) == nil)
+precondition(region(sheet, [parent], scale: 0) == nil)
+let secondary = CGRect(x: -2048, y: -240, width: 1920, height: 1080)
+let child = CGRect(x: -1792, y: -40, width: 640, height: 320)
+let retina = WindowProjection.crop(active: child, visible: [child, secondary],
+    content: CGRect(x: 5, y: 12, width: 480, height: 270), contentScale: 0.25, displayScale: 2,
+    pixels: CGSize(width: 1024, height: 600))
+precondition(retina == CGRect(x: 138, y: 124, width: 320, height: 160))
+
+var allocation: CVPixelBuffer?
+precondition(CVPixelBufferCreate(nil, 128, 64, kCVPixelFormatType_32BGRA, nil, &allocation) == kCVReturnSuccess)
+let pixels = allocation!
+CVPixelBufferLockBaseAddress(pixels, [])
+let address = CVPixelBufferGetBaseAddress(pixels)!
+let stride = CVPixelBufferGetBytesPerRow(pixels)
+memset(address, 0, stride * 64)
+for y in 8..<40 { memset(address.advanced(by: stride * y + 40 * 4), 159, 24 * 4) }
+CVPixelBufferUnlockBaseAddress(pixels, [])
+let cropped = WindowProjection.project(pixels, crop: CGRect(x: 40,y: 8,width: 24,height: 32))!
+CVPixelBufferLockBaseAddress(cropped,.readOnly)
+for y in 0..<64 {
+    let row = CVPixelBufferGetBaseAddress(cropped)!.advanced(by: CVPixelBufferGetBytesPerRow(cropped) * y)
+    for x in 0..<(128 * 4) { precondition(abs(Int(row.load(fromByteOffset: x, as: UInt8.self)) - 159) <= 1) }
+}
+CVPixelBufferUnlockBaseAddress(cropped,.readOnly)
+precondition(WindowProjection.project(pixels,crop: CGRect(x: -1, y: 0, width: 128, height: 64)) == nil)
+print("Passed window, sheet, padding, ambiguity, Retina, off-screen and pixel projection checks")
+
+func allowed(_ n: String, _ a: [String], _ held: [String] = []) -> Bool {
+    WindowInput.problem(.event(n, a, held), units: (1279, 735)) == nil
+}
+precondition(!allowed("key", ["super", "W"]))
+precondition(!allowed("key", ["tab"], ["cmd"]))
+precondition(!allowed("key", ["cmd", "shift", "3"]))
+precondition(!allowed("key", ["ctrl", "cmd", "l"]))
+precondition(!allowed("key", ["cmd", "n", "w"]))
+precondition(!allowed("keydown", ["cmd"]))
+precondition(!allowed("key", ["cmd", "n"]) && !allowed("key", ["shift", "tab"]))
+precondition(!allowed("key", ["return"]) && !allowed("click", ["0", "1"], ["cmd"]))
+precondition(!allowed("drag", ["0", "0", "1", "2"], ["option"]))
+var input = RilReader()
+let literal = input.feed("«type!\"a\\n字\"»"[...])
+precondition(!literal.isEmpty && literal.allSatisfy { WindowInput.problem($0, units: (1279, 735)) == nil })
+precondition(WindowInput.problem(.text("\u{1b}"), units: (1279, 735)) != nil)
+precondition(allowed("click", ["1279", "735"]) && !allowed("click", ["1280", "735"]))
+precondition(!allowed("drag", ["0", "0", "1", "-1"]) && !allowed("click", []))
+precondition(allowed("scroll", ["-4", "1279", "735"]) && !allowed("scroll", ["-4", "0", "736"]))
+print("Window input checks passed")
+
+let binding = WindowBinding(pid: 10, id: 20, frame: parent)
+let menu = WindowBinding(pid: 10, id: 21, frame: CGRect(x: 119, y: 412, width: 164, height: 76))
+let tap = CGPoint(x: 156, y: 455)
+let unrelated = WindowBinding(pid: 11, id: 22, frame: menu.frame)
+let panel = WindowBinding(pid: 10, id: 23, frame: sheet)
+let straddles = WindowBinding(pid: 10, id: 24, frame: menu.frame.offsetBy(dx: -40, dy: 0))
+precondition(binding.destination(at: tap, in: [menu, binding]) == menu)
+precondition(menu.local(tap) == CGPoint(x: 37, y: 43))
+precondition(binding.destination(at: tap, in: [binding, menu]) == binding)
+precondition(binding.destination(at: tap, in: [unrelated, binding]) == binding)
+precondition(binding.destination(at: tap, in: [straddles, binding]) == binding)
+precondition(binding.destination(at: tap, in: [panel, binding]) == nil)
+precondition(binding.destination(at: tap, in: [menu]) == nil)
+precondition(binding.destination(at: .zero, in: [menu, binding]) == nil)
+print("Passed child surface routing and stale window checks")
+
+// A scratch file under SwiftPM's build directory, with synthetic secrets.
+func checkLocalEndpoint() throws {
+    let directory = URL(fileURLWithPath: ".build", isDirectory: true).appendingPathComponent(UUID().uuidString)
+    try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: directory) }
+    let path = directory.appendingPathComponent("endpoint.json")
+    func write(relay: String = "127.0.0.1:4567", key: String = "test", asr: String = "0") throws {
+        let data = try JSONEncoder().encode(["relay": relay, "key": key, "asr": asr])
+        try data.write(to: path)
+        try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: path.path)
+    }
+    try write()
+    precondition(LocalEndpoint.read(path.path)?.key == "test")
+    let link = directory.appendingPathComponent("symlink")
+    try FileManager.default.createSymbolicLink(at: link, withDestinationURL: path)
+    precondition(LocalEndpoint.read(link.path) == nil)
+    try FileManager.default.setAttributes([.posixPermissions: 0o644], ofItemAtPath: path.path)
+    precondition(LocalEndpoint.read(path.path) == nil)
+    for relay in ["localhost:100", "127.0.0.1:0", "0.0.0.0:123", "127.0.0.1:70000", "127.0.0.1:1\u{0}"] {
+        try write(relay: relay)
+        precondition(LocalEndpoint.read(path.path) == nil)
+    }
+    try write(key: "")
+    precondition(LocalEndpoint.read(path.path) == nil)
+    try write(asr: "1")
+    precondition(LocalEndpoint.read(path.path) == nil)
+}
+try checkLocalEndpoint()
+precondition(setenv("LIVE_LOOPBACK", "1", 1) == 0 && ln_loopback() == 1)
+print("Passed private endpoint and loopback checks")
+
+var versions = WindowFrames()
+versions.sent(17, version: 3)
+precondition(versions.observe(1, frame: 17) == 3)
+versions.interrupt()
+precondition(versions.version(1, frame: 17) == nil)
+precondition(versions.observe(2, frame: 17) == 3)
+versions.interrupt(stop: true)
+precondition(versions.observe(3, frame: 17) == nil)
+versions.sent(18, version: 4)
+precondition(versions.observe(4, frame: 18) == 4)
+print("Passed interrupted, reused and retired frame checks")
+
+// Like PanelTests, stay on the main actor for this whole check and cancel
+// the queued connection before it can start. Never instantiate a panel.
+MainActor.assumeIsolated {
+    let panel = Model()
+    panel.typedOnly = true
+    panel.mic = false
+    panel.micButton()
+    precondition(!panel.mic && panel.state == .off)
+    panel.typed = "  Example  "
+    panel.send()
+    precondition(panel.pending == "Example" && panel.state == .connecting && !panel.listening)
+    panel.typed = "Correction"
+    panel.send()
+    precondition(panel.pending == "Example\nCorrection")
+    panel.stop()
+    precondition(panel.pending == nil && panel.stopped)
+    panel.typed = "Replaced"
+    panel.send()
+    precondition(panel.pending == "Replaced" && !panel.stopped)
+    panel.toggle()
+    precondition(panel.pending == nil && panel.state == .off && !panel.listening)
+}
+print("Passed panel submit, correction, stop, re-submit and pause checks")

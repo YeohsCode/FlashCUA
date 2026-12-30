@@ -43,7 +43,7 @@ You can use FlashCUA on [macOS](live/README.md#macos), [Windows](live/WINDOWS.md
 | :--- | :--- |
 | [**Modal**](#run-qwen4-on-a-live-desktop) | You can run Qwen4 on one B300 or choose [DeepSeek, Inkling, or Glimmer](live/README.md#profiles). |
 | [**Reactor Serve**](https://www.reactor.inc/product/serve) | You can use [BlueDiver](https://github.com/reactor-team/reactor-cookbook/tree/main/examples/bluediver#set-up-reactor-serve)’s Mac app or Python client to run Qwen4 on one B200. |
-| [**Local GPU**](#run-qwen4-on-your-own-gpu) | You can run Qwen4 on [Windows (RTX&nbsp;3090)](live/WINDOWS.md#build-from-source), [Linux (RTX&nbsp;5090)](live/README.md#linux-server), and soon&nbsp;on&nbsp;Mac. |
+| [**Local GPU**](#run-qwen4-on-your-own-gpu) | You can run Qwen4 on [Windows (RTX&nbsp;3090)](live/WINDOWS.md#build-from-source), [Linux (RTX&nbsp;5090)](live/README.md#linux-server), and [Apple Silicon with MLX](live/MLX.md) in this fork. |
 
 ## Quickstart
 
