@@ -145,6 +145,37 @@ struct DesktopStamp: Equatable {
     }
 }
 
+/// The first foreground app is allowed to *remain* during startup. It still
+/// cannot receive input unless it is on the event allowlist. Entering the
+/// allowed set closes this exception. A departure latches until reconnect.
+struct DesktopFocus {
+    private var starting: pid_t?
+    private var entered = false
+    private(set) var paused = false
+
+    mutating func accepts(_ pid: pid_t?, bundle: String?, allowed: Set<String>) -> Bool {
+        guard !paused else { return false }
+        guard let pid, pid > 0 else { paused = true; return false }
+        if pid == getpid() { return true }  // the user's Live panel
+        if let id = bundle?.lowercased(), allowed.contains(id) {
+            if id != "com.apple.dock" { entered = true }
+            return true
+        }
+        if !entered {
+            if starting == nil { starting = pid }
+            if starting == pid { return true }
+        }
+        paused = true
+        return false
+    }
+
+    static func launcherNeeded(_ allowed: Set<String>, front: String?) -> Bool {
+        let targets = allowed.subtracting(["com.apple.dock"])
+        guard targets.count == 1, let front else { return true }
+        return !targets.contains(front.lowercased())
+    }
+}
+
 /// A local veto, never an input to inference. Test runs can limit which apps
 /// may receive input without selecting, opening or locating anything for the model.
 enum DesktopGuard {
@@ -208,6 +239,10 @@ enum DesktopGuard {
             guard let id = info[kCGWindowNumber as String] as? CGWindowID, !protected.contains(id) else { return deniedInput("protected_window") }
             let owner = info[kCGWindowOwnerName as String] as? String ?? ""
             let bundle = NSRunningApplication(processIdentifier: pid)?.bundleIdentifier
+            if let allow, bundle?.lowercased() == "com.apple.dock",
+               !DesktopFocus.launcherNeeded(allow, front: NSWorkspace.shared.frontmostApplication?.bundleIdentifier) {
+                return deniedInput("launcher_after_activation")
+            }
             return permits(bundle, owner: owner, keyboard: false, allow: allow)
         }
         return false

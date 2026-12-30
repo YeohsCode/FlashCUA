@@ -128,7 +128,7 @@ final class Hands {
                 } else {
                     guard inputCurrent else { rejected = true; return }
                     switch e.type {
-                    case .leftMouseDown, .rightMouseDown, .otherMouseDown, .scrollWheel, .leftMouseDragged:
+                    case .mouseMoved, .leftMouseDown, .rightMouseDown, .otherMouseDown, .scrollWheel, .leftMouseDragged:
                         guard DesktopGuard.permits(point: e.type == .scrollWheel ? at : e.location, allow: allowedApps, protected: protectedWindows)
                         else { blockInput(); return }
                     case .keyDown:

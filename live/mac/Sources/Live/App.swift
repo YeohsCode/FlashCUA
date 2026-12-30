@@ -75,6 +75,11 @@ import SwiftUI
         hands = Hands(area: { [eyes] in eyes.area }, pid: testWindow, dry: local?.execute == false, pointerOnly: local != nil || testWindow != nil)
         if desktop, let names = opt("allow-apps") {
             hands.allowedApps = Set(names.lowercased().split(separator: ",").map(String.init))
+            NSWorkspace.shared.notificationCenter.addObserver(forName: NSWorkspace.didActivateApplicationNotification,
+                                                               object: nil, queue: .main) { [weak self] note in
+                guard let app = note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication else { return }
+                MainActor.assumeIsolated { _ = self?.session?.checkFocus(app) }
+            }
             if args.contains("--protect-open") {
                 guard let ids = DesktopGuard.existing(allowed: hands.allowedApps ?? []) else {
                     fail("Unable to protect existing windows")
@@ -352,6 +357,12 @@ import SwiftUI
             guard let s, self.session === s, self.listening, s.acceptsSpeech(end) else { return }
             self.beginRequest()
             self.result = ""; self.words = t; self.fresh = true; self.state = .working
+        } }
+        s.onFocusLost = { [weak s] in Task { @MainActor in
+            guard let s, self.session === s, self.desktop else { return }
+            self.stopped = true
+            self.toggle()
+            self.problem = "Paused. A different application took focus."
         } }
         s.onBlocked = { [weak s] in Task { @MainActor in
             guard let s, self.session === s, self.desktop else { return }

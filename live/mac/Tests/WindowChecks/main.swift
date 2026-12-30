@@ -39,6 +39,23 @@ precondition(!DesktopGuard.permits("com.apple.dock", owner: "Dock", keyboard: tr
 precondition(DesktopGuard.permits("com.apple.dock", owner: "Dock", keyboard: false, allow: whitelist))
 print("Passed explicit desktop/window scope, permission veto and local CLI checks")
 
+let initialPID: pid_t = getpid() + 1
+var focus = DesktopFocus()
+precondition(focus.accepts(initialPID, bundle: "another", allowed: whitelist))
+precondition(focus.accepts(getpid(), bundle: nil, allowed: whitelist))
+precondition(focus.accepts(initialPID, bundle: "another", allowed: whitelist))
+precondition(focus.accepts(initialPID + 1, bundle: "com.apple.dock", allowed: whitelist))
+precondition(focus.accepts(initialPID + 2, bundle: "com.example.Editor", allowed: whitelist))
+precondition(!focus.accepts(initialPID, bundle: "another", allowed: whitelist))
+precondition(focus.paused && !focus.accepts(initialPID + 2, bundle: "com.example.Editor", allowed: whitelist))
+var unexpectedLaunch = DesktopFocus()
+precondition(unexpectedLaunch.accepts(initialPID, bundle: "original", allowed: whitelist))
+precondition(!unexpectedLaunch.accepts(initialPID + 1, bundle: "unexpected", allowed: whitelist))
+precondition(!DesktopFocus.launcherNeeded(whitelist, front: "com.example.Editor"))
+precondition(DesktopFocus.launcherNeeded(whitelist, front: "original"))
+precondition(DesktopFocus.launcherNeeded(whitelist.union(["another"]), front: "com.example.editor"))
+print("Passed foreground changes, cancellation latch and scoped launcher checks")
+
 let parent = CGRect(x: 100, y: 341, width: 1600, height: 900)
 let sheet = CGRect(x: 470, y: 567, width: 860, height: 448)
 let video = CGSize(width: 1280, height: 736)

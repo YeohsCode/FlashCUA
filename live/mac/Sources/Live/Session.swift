@@ -1,5 +1,6 @@
 import CLiveNet
 import Foundation
+import AppKit
 
 /// Audio timestamps, including the server's echoed "end", are in the
 /// client's monotonic clock. Never replay speech from an earlier listen.
@@ -57,6 +58,27 @@ final class Session {
     }
     var onVoiceError: (() -> Void)?
     var onBlocked: (() -> Void)?
+    var onFocusLost: (() -> Void)?
+    private var desktopFocus = DesktopFocus()
+
+    /// Listen for app changes and independently recheck on every frame and
+    /// immediately before delivery. Never disclose app identity to inference.
+    @discardableResult func checkFocus(_ activation: NSRunningApplication? = nil) -> Bool {
+        guard hands.pointerOnly, hands.pid == nil, !hands.dry, let allowed = hands.allowedApps else { return true }
+        let app = activation ?? NSWorkspace.shared.frontmostApplication
+        let (ok, first) = lock.withLock { () -> (Bool, Bool) in
+            if desktopFocus.paused { return (false, false) }
+            let accepted = desktopFocus.accepts(app?.processIdentifier, bundle: app?.bundleIdentifier, allowed: allowed)
+            return (accepted, !accepted)
+        }
+        if first {
+            _ = DesktopGuard.deniedInput("foreground_departed")
+            stop()
+            onFocusLost?()
+        }
+        return ok
+    }
+
     func microphone(_ listening: Bool) {
         onset = SpeechOnset()
         ctrl(lock.withLock { mic.change(listening, at: Clock.ms()) })
@@ -99,6 +121,7 @@ final class Session {
     private func note(_ r: [String: Any]) { lock.lock(); log.append(r); lock.unlock() }
 
     func start() {
+        guard checkFocus() else { return }
         if hands.pointerOnly { lock.withLock { windowFrames.interrupt(stop: true) } }
         if let omni {
             hands.units = (999, 999)
@@ -111,7 +134,7 @@ final class Session {
         let t = DispatchSource.makeTimerSource(flags: .strict, queue: DispatchQueue(label: "clock", qos: .userInteractive)); t.schedule(deadline: .now() + .milliseconds(50), repeating: .microseconds(Int(Session.every * 1000)), leeway: .nanoseconds(0)); t.setEventHandler { self.tick() }; t.resume(); timer = t
     }
     private func tick() {
-        if closed { return }; if gate.use(0, { ln_waiting(link) }) > 0 { note(["skipped": Clock.ms()]); return }                                // the last frame is still leaving; the next one carries its changes
+        if closed || !checkFocus() { return }; if gate.use(0, { ln_waiting(link) }) > 0 { note(["skipped": Clock.ms()]); return }                                // the last frame is still leaving; the next one carries its changes
         // A completion during look() belongs to a subsequent frame, even
         // when encoding takes longer than the action itself.
         let acted = lock.withLock { self.acted }
@@ -217,6 +240,7 @@ final class Session {
                     let desktop = lock.withLock { desktopFrames[frame] }
                     hands.run(s, valid: {
                         if !self.hands.pointerOnly { return true }
+                        guard self.checkFocus() else { return false }
                         if let stamp, !self.acceptsIntent(stamp) { return false }
                         guard let version, self.eyes.valid(version) else { return false }
                         if self.hands.pid == nil, desktop?.permits(s, current: DesktopStamp.current()) != true { return false }
