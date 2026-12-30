@@ -94,7 +94,7 @@ final class Session {
         send(Kind.audio, Data(bytes: &n, count: 4) + Data(bytes: &t, count: 8) + pcm)
     }
     var loseNext = false                       // for a test: the next H.265 picture never leaves
-    var onStuck: ((Int?) -> Void)?, onWords: ((String) -> Void)?, onHeard: ((String, Double) -> Void)?
+    var onStuck: ((Int?, String?) -> Void)?, onWords: ((String) -> Void)?, onHeard: ((String, Double) -> Void)?
     private func note(_ r: [String: Any]) { lock.lock(); log.append(r); lock.unlock() }
 
     func start() {
@@ -177,7 +177,7 @@ final class Session {
                 }
                 else if let u = o["units"] as? [Double], u.count == 2 { hands.units = (u[0], u[1]) }
                 else if o["resync"] != nil { note(["resync": t]); eyes.forget() }
-                else if o["stuck"] != nil { if hands.pointerOnly || hands.pid != nil { interrupt(stop: true) }; note(["stuck": t]); onStuck?(o["token_limit"] as? Int) }
+                else if o["stuck"] != nil { if hands.pointerOnly || hands.pid != nil { interrupt(stop: true) }; note(["stuck": t]); onStuck?(o["token_limit"] as? Int, o["omni_stop"] as? String) }
                 else if let turn = o["turn"] as? [String: Any] { note(["turn": turn]); onTurn?(turn) } else { note(o) }
             }
         }

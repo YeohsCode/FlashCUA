@@ -86,6 +86,7 @@ class Source:
     intent: float
     size: tuple
     thumbnail: np.ndarray
+    marks: dict | None = None
 
     @classmethod
     def capture(cls, frame, intent):

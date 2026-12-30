@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# --preview builds a separate ad hoc .build/LivePreview.app, never Live.app.
+# --preview builds a separate .build/LivePreview.app, never Live.app.
 set -euo pipefail
 cd "$(dirname "$0")"
 test -x .build/release/Live || { echo 'First run swift build -c release' >&2; exit 1; }
@@ -9,7 +9,8 @@ identity="${LIVE_SIGN_IDENTITY:-}"
 if [[ "$#" == 1 && "$1" == --preview ]]; then
     name=LivePreview
     destination=".build/$name.app"
-    identity=-
+    # Stable identity when explicitly configured. A failed signature must never fall back.
+    identity="${LIVE_PREVIEW_SIGN_IDENTITY:--}"
     if [[ -L "$destination" ]] || pgrep -x "$name" >/dev/null; then
         echo 'Refusing to replace a symlink or a running preview.' >&2
         exit 1

@@ -10,7 +10,7 @@ INPUT_RATE, OUTPUT_RATE = 16_000, 24_000
 SILENCE = bytes(INPUT_RATE * 2)
 
 
-def init(system, tools, *, fc=True, audio=True, slices=1, video=True):
+def init(system, tools, *, fc=True, audio=True, slices=1, video=True, budget=None):
     if type(slices) is not int or not 1 <= slices <= 9:
         raise ValueError("invalid vision slice budget")
     payload = dict(mode="full_duplex", use_tts=True, fc_duplex=fc, max_slice_nums=slices)
@@ -19,6 +19,12 @@ def init(system, tools, *, fc=True, audio=True, slices=1, video=True):
             input_mode="omni" if video else "audio", generate_audio=audio,
             system={"segments": [{"kind": "text", "text": system}], "tools": tools},
             config={"decode_mode": "greedy", "decoding_policy": "constrained_decoding"})
+        if budget is not None:
+            if type(budget) is not int or not 1 <= budget <= 45:
+                raise ValueError("invalid non-spoken budget")
+            payload["config"]["unit_policy"] = {
+                "non_spoken_budgets_while_listening": [budget],
+                "non_spoken_budgets_while_speaking": [min(25, budget)]}
     else:
         payload.update(system_prompt=system)
     return payload

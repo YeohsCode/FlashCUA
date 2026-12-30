@@ -159,6 +159,10 @@ func checkLocalEndpoint() throws {
     try JSONSerialization.data(withJSONObject: caps).write(to: path)
     let endpoint = LocalEndpoint.read(path.path)
     precondition(endpoint?.omni == true && endpoint?.hasMicrophone == true && endpoint?.execute == false)
+    var labelled = caps
+    labelled["marks"] = true
+    try JSONSerialization.data(withJSONObject: labelled).write(to: path)
+    precondition(LocalEndpoint.read(path.path)?.marks == true)
     try write(asr: "1")
     precondition(LocalEndpoint.read(path.path)?.asr == "1")
     try write(asr: "yes")

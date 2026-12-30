@@ -99,6 +99,9 @@ class Engine:
                         config["generate_audio"] != payload["generate_audio"] or
                         config["decoding_policy"] != "constrained_decoding"):
                     raise RuntimeError("O5 capabilities missing")
+                policy = payload.get("config", {}).get("unit_policy", {})
+                if any(config["unit_policy"].get(k) != v for k, v in policy.items()):
+                    raise RuntimeError("O5 token budget not applied")
             yield ws
 
 

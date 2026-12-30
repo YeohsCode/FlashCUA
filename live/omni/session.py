@@ -53,6 +53,7 @@ class Duplex(FrameReceiver):
 
     def _reset_stream(self):
         self.counter = 0
+        self.proof = None
         self.inflight, self.units = {}, {}
         self.calls.clear()
         self.finished.clear()
@@ -83,6 +84,7 @@ class Duplex(FrameReceiver):
             self._answer(self.delivery.call, "cancelled")
             self.delivery = None
         self.repeat = Repetition()
+        self.proof = None
         self.enabled = self.await_voice = False
         self.sequence = 0
 
@@ -150,6 +152,7 @@ class Duplex(FrameReceiver):
         if not pending or pending.done is None:
             return
         if pending.error:
+            self.proof = None
             self._answer(pending.call, "rejected")
         elif (self.lost or frame is None or frame.acted < pending.number or
               frame.t < pending.done or frame.n <= pending.source.frame):
@@ -158,6 +161,7 @@ class Duplex(FrameReceiver):
             current = Source.capture(frame, self.intent)
             changed = pending.source.change(current) > .0002
             self.repeat.observe(pending.action.program, changed)
+            self.proof = pending
             self._answer(pending.call, "delivered", screen_changed=changed, needs_visual_check=True)
             self.log.append(dict(executed=pending.number, frame=frame.n, changed=int(changed),
                                  confirm_ms=frame.t-pending.done, age_ms=pending.done-pending.source.captured))
@@ -183,8 +187,19 @@ class Duplex(FrameReceiver):
         if (not original or not source or self.terminal or original.intent != self.intent or
                 source.intent != self.intent or self.intent == 0):
             return self._reject(call_id, "cancelled")
+        if ev.get("error"):
+            return self._reject(call_id, gui.parse_failure(ev["error"]))
+        call = ev.get("call")
+        selected = None
+        if self.o.get("marks") and type(call) is dict and call.get("name") in ("click_mark", "propose_mark"):
+            from .marks import resolve
+            latest = Source.capture(self.latest, self.intent) if self.latest else None
+            try:
+                selected = resolve(call, original, source, latest, execute=self.o["execute"])
+            except ValueError:
+                return self._reject(call_id, "stale_or_invalid_mark")
         try:
-            action = gui.parse(ev.get("call"))
+            action = gui.parse(selected or call, point_tools=not selected and self.o.get("point_tools", False))
         except ValueError:
             return self._reject(call_id, "invalid_arguments")
         if action.kind == "propose" and not self.o["execute"]:
@@ -207,6 +222,13 @@ class Duplex(FrameReceiver):
         if self.delivery:
             return self._reject(call_id, "pending_delivery")
         if action.kind == "finish":
+            if action.status == "done":
+                last = self.proof
+                if (not self.enabled or not last or self.lost or last.number != self.n or
+                        last.source.intent != self.intent or original.acted != self.n or
+                        original.captured < last.done or source.acted != self.n or
+                        source.captured < last.done or source.change(last.source) <= .0002):
+                    return self._reject(call_id, "cannot_confirm_effect")
             self.log.append(dict(final=1, at=now(), claimed=int(action.status == "done")))
             self.enabled = False
             self.terminal = True
@@ -226,10 +248,11 @@ class Duplex(FrameReceiver):
         self.n += 1
         print(f"o5 command={self.n} unit={self.next_unit-1} frame={source.frame} "
               f"type={action.kind} age_ms={now()-source.received:.0f}", flush=True)
+        self.proof = None
         self.delivery = Delivery(call_id, self.n, source, action, now())
         self.log.append(dict(n=self.n, frame=source.frame, t_cap=source.captured,
                              first=now(), intention=self.intent,
-                             text_action=int(action.kind == "type"),
+                             marked=int(bool(selected)), text_action=int(action.kind == "type"),
                              pointer_action=int(action.kind != "type")))
         packet = wire.tokens([(self.n, source.frame, True, action.program)])
         self.link.send(wire.COMMAND, ACTION.pack(self.intent) + packet)
@@ -291,6 +314,13 @@ class Duplex(FrameReceiver):
         if not self.closed and not self.restart:
             raise ConnectionError("O5 connection lost")
 
+    def _image(self, origin, frame):
+        rgb = pixels(frame)
+        if self.o.get("marks"):
+            from .marks import label
+            rgb, origin.marks = label(rgb)
+        return protocol.jpeg(rgb)
+
     async def _write(self, ws):
         deadline = now() + 1000
         while not self.closed and not self.restart:
@@ -313,7 +343,7 @@ class Duplex(FrameReceiver):
             pcm = self.audio.take(frame.t + deadline - frame.at)
             origin = Source.capture(frame, self.intent)
             deadline += 1000
-            image = await asyncio.to_thread(protocol.jpeg, pixels(frame))
+            image = await asyncio.to_thread(self._image, origin, frame)
             if self.restart or self.closed:
                 return
             name = str(self.counter)
@@ -365,7 +395,7 @@ class Duplex(FrameReceiver):
             # Third-party exceptions and raw WS bodies may contain user content.
             reason = str(exc) if isinstance(exc, StopRun) else type(exc).__name__
             print(f"O5 session stopped ({reason})", flush=True)
-            self._send(stuck=True)
+            self._send(stuck=True, omni_stop=reason if isinstance(exc, StopRun) else 'protocol')
         finally:
             self.closed = True
             self.audio.listen(False, 0)

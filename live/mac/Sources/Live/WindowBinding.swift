@@ -139,8 +139,8 @@ struct DesktopStamp: Equatable {
     }
 
     func permits(_ step: Step, current: DesktopStamp?) -> Bool {
-        guard current == self else { return false }
-        if case .text = step { return permitsText }
+        guard current == self else { return DesktopGuard.deniedInput("focus_or_window_changed") }
+        if case .text = step, !permitsText { return DesktopGuard.deniedInput("protected_keyboard") }
         return true
     }
 }
@@ -148,6 +148,11 @@ struct DesktopStamp: Equatable {
 /// A local veto, never an input to inference. Test runs can limit which apps
 /// may receive input without selecting, opening or locating anything for the model.
 enum DesktopGuard {
+    // These fixed diagnostics contain neither screen content nor window names.
+    static func deniedInput(_ reason: StaticString) -> Bool {
+        print("desktop veto=\(reason)")
+        return false
+    }
     private static let denied: Set<String> = [
         "com.apple.securityagent", "com.apple.authorizationhost", "com.apple.securityuiagent",
         "com.apple.usernotificationcenter", "com.apple.notificationcenterui",
@@ -157,13 +162,13 @@ enum DesktopGuard {
     ]
     static func permits(_ bundle: String?, owner: String, keyboard: Bool, allow: Set<String>?) -> Bool {
         guard !["UserNotificationCenter", "SecurityAgent", "SecurityUIAgent",
-                "CoreServicesUIAgent", "loginwindow", "NotificationCenter"].contains(owner) else { return false }
+                "CoreServicesUIAgent", "loginwindow", "NotificationCenter"].contains(owner) else { return deniedInput("system_surface") }
         let id = bundle?.lowercased()
-        if let id, denied.contains(id) || id.hasPrefix("com.apple.security.") { return false }
-        if keyboard && id == "com.apple.dock" { return false }
+        if let id, denied.contains(id) || id.hasPrefix("com.apple.security.") { return deniedInput("system_or_terminal") }
+        if keyboard && id == "com.apple.dock" { return deniedInput("launcher_text") }
         guard let allow else { return true }
-        guard let id else { return false }
-        return allow.contains(id)
+        guard let id else { return deniedInput("unidentified_owner") }
+        return allow.contains(id) || deniedInput("outside_scope")
     }
 
     /// Protect old documents by their original window IDs, even when minimized.
@@ -183,7 +188,7 @@ enum DesktopGuard {
         guard let app = NSWorkspace.shared.frontmostApplication, app.processIdentifier != getpid() else { return false }
         if !protected.isEmpty {
             guard let top = WindowBinding.visible(app.processIdentifier).first,
-                  !protected.contains(top.id) else { return false }
+                  !protected.contains(top.id) else { return deniedInput("protected_document") }
         }
         return permits(app.bundleIdentifier, owner: app.localizedName ?? "", keyboard: true, allow: allow)
     }
@@ -198,9 +203,9 @@ enum DesktopGuard {
             if pid == getpid() {
                 // The full-screen cursor overlay is transparent to input, the panel is not.
                 if info[kCGWindowLayer as String] as? Int == NSWindow.Level.screenSaver.rawValue { continue }
-                return false
+                return deniedInput("live_panel")
             }
-            guard let id = info[kCGWindowNumber as String] as? CGWindowID, !protected.contains(id) else { return false }
+            guard let id = info[kCGWindowNumber as String] as? CGWindowID, !protected.contains(id) else { return deniedInput("protected_window") }
             let owner = info[kCGWindowOwnerName as String] as? String ?? ""
             let bundle = NSRunningApplication(processIdentifier: pid)?.bundleIdentifier
             return permits(bundle, owner: owner, keyboard: false, allow: allow)

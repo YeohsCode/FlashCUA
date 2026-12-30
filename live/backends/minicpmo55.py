@@ -32,8 +32,9 @@ def bind(runtime, options, previous=None):
 
 
 def payload(config):
-    system, tools = gui.prompt(config["execute"], config["voice"])
-    return protocol.init(system, tools, audio=config["voice"], slices=config["slices"])
+    system, tools = gui.prompt(config["execute"], config["voice"], point_tools=config.get("point_tools", False),
+                               marks=config.get("marks", False))
+    return protocol.init(system, tools, audio=config["voice"], slices=config["slices"], budget=config.get("budget"))
 
 
 class Session(Duplex):
@@ -41,7 +42,11 @@ class Session(Duplex):
     async def warm(cls, engine, frames, sizes, options, quiet):
         # Verify one real audio/video decode and FC handshake before publishing
         # a client endpoint. Nothing from this disposable KV survives the socket.
-        image = protocol.jpeg(np.zeros((448, 448, 3), np.uint8))
+        rgb = np.zeros((448, 448, 3), np.uint8)
+        if options.get("marks"):
+            from omni.marks import label
+            rgb, _ = label(rgb)
+        image = protocol.jpeg(rgb)
         async with asyncio.timeout(75), engine.connect(payload(options)) as ws:
             await ws.send_json(protocol.append("warm", protocol.SILENCE, image))
             started = False

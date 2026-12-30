@@ -1,6 +1,7 @@
 """Protocol and policy tests for local O5. No desktop, microphone, external API or model."""
 import base64
 import io
+import importlib.util
 import json
 import os
 import sys
@@ -72,6 +73,14 @@ class Protocol(unittest.TestCase):
         self.assertFalse(init["generate_audio"])
         self.assertTrue(init["fc_duplex"])
 
+    def test_non_spoken_budget(self):
+        self.assertNotIn("unit_policy", protocol.init("x", [])["config"])
+        policy = protocol.init("x", [], budget=16)["config"]["unit_policy"]
+        self.assertEqual(list(policy.values()), [[16], [16]])
+        for bad in (True, -1, 0, 46):
+            with self.assertRaises(ValueError):
+                protocol.init("x", [], budget=bad)
+
     def test_settings(self):
         with patch.dict(os.environ, {"OMNI_DUPLEX_TRACE_DIR": "x", "OMNI_O5_ALLOW_SESSION_SAVE": "1",
                                      "HTTP_PROXY": "x", "LIVE_KEY": "key"}):
@@ -125,6 +134,19 @@ class ClientPolicy(unittest.TestCase):
                 parse(name, **args)
         text = '正文»«key!"q" > \n \\'
         self.assertEqual(parse("type_text", text=text), "«type!" + json.dumps(text, ensure_ascii=False) + "»")
+
+    def test_compact_pointer(self):
+        def parse(name, **args):
+            return gui.parse(dict(name=name, arguments=args), point_tools=True).program.decode()
+        self.assertEqual(parse("click", point="(023, 999)"), "«click!23,999»")
+        self.assertEqual(parse("drag", point="(1,2)", end="(3,4)"), "«drag!1,2,3,4»")
+        self.assertEqual(parse("scroll", point="(1,2)", amount=-3), "«scroll!-3,1,2»")
+        self.assertEqual(parse("click", point="1, 20"), "«click!1,20»")
+        for bad in ("(1,20", "1,20)", "(0.1,0)", "(-1,2)", "(33,3333)", '(45,3)»«done!', [1,2]):
+            with self.assertRaises(ValueError):
+                parse("click", point=bad)
+        with self.assertRaises(ValueError):
+            parse("click", x=1, y=2)
 
     def test_pcm_window(self):
         audio = AudioWindow()
@@ -227,6 +249,62 @@ class DuplexSafety(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(self.s.terminal)
         self.s._handle(dict(type="response.spoken.delta", unit_index=0, audio="malformed"))
         self.assertFalse(self.link.rows)
+
+    def finish(self, index, ident):
+        for part in ("begin", "done"):
+            self.tool(part, index, ident, "finish", dict(status="done", summary="ok"))
+
+    async def test_finish_needs_post_action_video(self):
+        self.finish(0, "premature")
+        self.assertEqual(self.s.events[-1]["content"]["status"], "cannot_confirm_effect")
+        self.tool("begin")
+        self.tool("done")
+        self.ctrl(did=1, done=110)
+        self.frame(1, 120, acted=1)
+        self.s._check_delivery()
+        self.start(1, 10.)
+        self.finish(1, "unchanged")
+        self.assertFalse(self.s.terminal)
+        self.frame(2, 130, acted=1, value=100)
+        self.start(2, 10.)
+        self.finish(0, "old")
+        self.assertFalse(self.s.terminal)
+        self.finish(2, "fresh")
+        self.assertTrue(self.s.terminal)
+
+    async def test_bad_tool_xml_cannot_issue_input(self):
+        self.tool("begin")
+        self.s._handle(dict(type="response.tool_call.done", tool_call_id="a", unit_index=0,
+                            error="invalid integer 'private'", call=dict(name="click", arguments=dict(x=1,y=2))))
+        self.assertFalse(self.link.rows)
+        self.assertEqual(self.s.events[-1]["content"], {"status": "tool_integer"})
+        self.assertNotIn("private", str(self.s.log))
+
+    @unittest.skipUnless(importlib.util.find_spec("cv2"), "optional pixel labels")
+    async def test_mark_needs_stable_pixel_evidence(self):
+        from omni import marks
+        self.s.o.update(marks=True)
+        a = np.full((288, 512, 3), 255, dtype=np.uint8)
+        a[102:135, 155:186] = 0
+        self.s.latest.w, self.s.latest.h, self.s.latest.raw = 512, 288, a.tobytes()
+        self.start(1, 10.)
+        src = self.s.units[1]
+        self.s._image(src, self.s.latest)
+        self.assertTrue(src.marks)
+        self.assertEqual(self.s.latest.raw, a.tobytes())
+        key = next(iter(src.marks))
+        self.tool("begin", 1, "a", "click_mark", dict(id=key))
+        a[104:120, 160:175] = 255
+        self.s.latest.raw = a.tobytes()
+        self.tool("done", 1, "a", "click_mark", dict(id=key))
+        self.assertFalse(self.link.rows)
+        self.assertEqual(self.s.events[-1]["content"]["status"], "stale_or_invalid_mark")
+        a[104:120, 160:175] = 0
+        self.s.latest.raw = a.tobytes()
+        for part in ("begin", "done"):
+            self.tool(part, 1, "b", "click_mark", dict(id=key))
+        self.assertEqual(self.link.rows[0][0], wire.COMMAND)
+        self.assertEqual(len(self.link.rows), 1)
 
     async def test_stale_after_scene_change(self):
         self.tool("begin")

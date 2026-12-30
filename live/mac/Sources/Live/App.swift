@@ -316,6 +316,12 @@ import SwiftUI
         // reconnected panel. Check identity inside each main-actor task.
         s.onClosed = { [weak s] in Task { @MainActor in
             guard let s, self.session === s else { return }
+            if self.local?.omni == true {
+                self.stopped = true
+                self.toggle()
+                self.problem = "Paused. Local stream closed. Send a new request to reconnect."
+                return
+            }
             self.session = nil
             if self.local != nil { self.level = 0; self.deaf() }
             s.close(inBackground: true)
@@ -350,9 +356,19 @@ import SwiftUI
             self.mute()
             self.micSays("The microphone is off. Local speech recognition failed. Typing works.")
         } }
-        s.onStuck = { [weak s] limit in Task { @MainActor in
+        s.onStuck = { [weak s] limit, reason in Task { @MainActor in
             guard let s, self.session === s else { return }
             self.stopped = true
+            if self.local?.omni == true {
+                self.toggle()
+                switch reason {
+                case "overloaded": self.problem = "Paused. Local inference fell behind the screen."
+                case "no_video": self.problem = "Paused. No fresh video."
+                case "no_receipt": self.problem = "Paused. No input confirmation."
+                default: self.problem = "Paused. Local model session ended."
+                }
+                return
+            }
             self.state = .ready
             if let limit {
                 self.problem = "Stopped at the \(limit)-token limit. Check the window before continuing."
@@ -394,7 +410,7 @@ import SwiftUI
         if session != nil { say(t) } else { pending = pending.map { $0 + "\n" + t } ?? t; result = ""; words = t; if state == .off { mic = false; toggle() } }
     }
     private func beginRequest() {
-        if problem.hasPrefix("Stopped at the ") || problem == "Stopped for your input" { problem = "" }
+        if problem.hasPrefix("Stopped at the ") || problem == "Stopped for your input" || (local?.omni == true && problem.hasPrefix("Paused.")) { problem = "" }
         if !mic { micSays(nil) }
         if state != .working && pending == nil {
             startedAt = Clock.ms()
@@ -563,7 +579,7 @@ struct Pill: View {
                                     }.buttonStyle(.plain).accessibilityLabel("Pause")
                                 }
                             }
-                            Text(m.timeLabel).monospacedDigit().foregroundStyle(.white.opacity(0.8))
+                            Text(m.timeLabel).lineLimit(1).fixedSize().monospacedDigit().foregroundStyle(.white.opacity(0.8))
                             if m.desktop && m.state != .off {
                                 // An indicator for the human operator. Never sent as model context.
                                 Text(NSWorkspace.shared.frontmostApplication?.localizedName ?? "Desktop")
@@ -652,7 +668,13 @@ final class KeyPanel: NSPanel { override var canBecomeKey: Bool { true } }
     }
     private static var shrink: DispatchWorkItem?
     /// After typing into the pill, the keyboard goes back to the app in front (where the agent types next).
-    static func giveBackKeys() { guard let p = panel, p.isKeyWindow else { return }; p.orderOut(nil); p.orderFrontRegardless() }
+    static func giveBackKeys() {
+        guard let p = panel else { return }
+        if p.isKeyWindow { p.orderOut(nil); p.orderFrontRegardless() }
+        // A click via an accessibility client can activate even a nonactivating panel.
+        // Relinquish our own activation without choosing an app or raising any window.
+        if NSApp.isActive && model.desktop { NSApp.deactivate() }
+    }
     /// The pill's window: as large as the pill, at the top in the middle, on every space, and beside whatever app is in front (with Stage Manager on,
     /// a window of an app not on the stage is made all but transparent: the pill vanished as soon as another app came to the front).
     static func makePanel(level: NSWindow.Level = .statusBar) -> KeyPanel {
@@ -692,7 +714,8 @@ final class KeyPanel: NSPanel { override var canBecomeKey: Bool { true } }
     private static func showPanel() {
         model.typedOnly = model.boundApp != nil || args.contains("--typed-only") || model.local?.hasMicrophone == false
         if let endpoint = model.local, endpoint.omni {
-            model.engine = "MiniCPM-o 5.5 · " + (endpoint.execute == true ? "Control" : "Observe")
+            model.engine = "MiniCPM-o 5.5 · " + (endpoint.execute == true ? "Control" : "Observe") +
+                (endpoint.marks == true ? " · Marks" : "")
         } else { model.engine = opt("engine") ?? (model.local == nil ? nil : "MLX") }
         if model.typedOnly || model.local != nil { model.mic = false }
         let p = makePanel(); let v = p.contentView!

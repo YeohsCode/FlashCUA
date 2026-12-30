@@ -8,11 +8,12 @@ struct LocalEndpoint: Decodable {
     let asr: String
     var voice: Bool? = nil
     var execute: Bool? = nil
+    var marks: Bool? = nil
     var omni: Bool { asr == "omni-v1" }
     var hasMicrophone: Bool { asr == "1" || (omni && voice == true) }
     private var compatible: Bool {
         if omni { return voice != nil && execute != nil }
-        return ["0", "1"].contains(asr) && voice == nil && execute == nil
+        return ["0", "1"].contains(asr) && voice == nil && execute == nil && marks == nil
     }
 
     /// A missing or mistyped --window must never silently enable the desktop.

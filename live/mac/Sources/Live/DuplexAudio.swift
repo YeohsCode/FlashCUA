@@ -25,6 +25,7 @@ struct SpeechSequence {
         pending += samples
         return true
     }
+    mutating func resetPending() { pending = 0 }
     mutating func played(_ stamp: Double, _ samples: Int) {
         if stamp == intent { pending = max(0, pending - samples) }
     }
@@ -69,6 +70,7 @@ final class DuplexAudio {
     private let format = AVAudioFormat(standardFormatWithSampleRate: 24000, channels: 1)!
     private var sequence = SpeechSequence()
     private var listening = false
+    private var playID = 0
     var onFailure: (() -> Void)?
 
     func microphone(_ receive: @escaping (AVAudioPCMBuffer, Double) -> Void) throws {
@@ -81,6 +83,8 @@ final class DuplexAudio {
         queue.sync { if listening { releaseGraph() } }
     }
     private func releaseGraph() {
+        playID &+= 1
+        sequence.resetPending()
         player?.stop()
         if listening { engine?.inputNode.removeTap(onBus: 0) }
         engine?.stop()
@@ -120,6 +124,7 @@ final class DuplexAudio {
     func cancel(_ stamp: Double, close: Bool = false) {
         queue.async {
             self.sequence.reset(stamp)
+            self.playID &+= 1
             self.player?.stop()
             if close { self.releaseGraph() }
         }
@@ -133,6 +138,7 @@ final class DuplexAudio {
         let n = (data.count - 12) / 2
         queue.async {
             let failed = self.sequence.failed
+            let first = self.sequence.pending == 0
             guard self.sequence.accept(stamp, seq, samples: n) else {
                 if !failed && self.sequence.failed { self.player?.stop(); self.onFailure?() }
                 return
@@ -149,11 +155,27 @@ final class DuplexAudio {
                         channel[i] = Float(raw.loadUnaligned(fromByteOffset: 12+i*2, as: Int16.self)) / 32768
                     }
                 }
+                if first {
+                    self.playID &+= 1
+                    if player.isPlaying { player.stop() }
+                }
+                let playback = self.playID
                 player.scheduleBuffer(buffer, completionCallbackType: .dataPlayedBack) { [weak self] _ in
                     guard let self else { return }
-                    self.queue.async { self.sequence.played(stamp, n) }
+                    self.queue.async {
+                        if self.playID == playback { self.sequence.played(stamp, n) }
+                    }
                 }
-                if !player.isPlaying { player.play() }
+                if first {
+                    // The model generates bursts at 1 Hz. A short lead absorbs the
+                    // observed synthesis jitter and is cancelled by the same intent gate.
+                    self.queue.asyncAfter(deadline: .now() + .milliseconds(360)) { [weak self] in
+                        guard let self, playback == self.playID, !self.sequence.failed,
+                              self.sequence.pending > 0, let player = self.player,
+                              self.engine?.isRunning == true else { return }
+                        player.play()
+                    }
+                }
             } catch {
                 self.sequence.reset(0)
                 self.releaseGraph()
