@@ -15,6 +15,12 @@ final class Hands {
     private var desktopFrameValid: (() -> Bool)?
     private var desktopRelease: CGEventType?
     private var rejected = false
+    // Accessed only from the serial input queue, including the refusal callback.
+    private(set) var blockedByPolicy = false
+    private func blockInput() {
+        rejected = true
+        blockedByPolicy = true
+    }
     private var inputEpoch = 0  // only accessed on q
     private var inputCurrent: Bool {
         guard let target else {
@@ -79,6 +85,7 @@ final class Hands {
     func run(_ s: Step, valid: (() -> Bool)? = nil, refused: (() -> Void)? = nil, done: @escaping (Double) -> Void) {
         let e = lock.withLock { epoch }
         q.async {
+            self.blockedByPolicy = false
             guard self.lock.withLock({ e == self.epoch }) else { refused?(); return }
             let binding = self.window?()
             guard self.window == nil || binding != nil, valid?() ?? true else { refused?(); return }
@@ -123,10 +130,10 @@ final class Hands {
                     switch e.type {
                     case .leftMouseDown, .rightMouseDown, .otherMouseDown, .scrollWheel, .leftMouseDragged:
                         guard DesktopGuard.permits(point: e.type == .scrollWheel ? at : e.location, allow: allowedApps, protected: protectedWindows)
-                        else { rejected = true; return }
+                        else { blockInput(); return }
                     case .keyDown:
                         guard DesktopGuard.permitsKeyboard(allow: allowedApps, protected: protectedWindows)
-                        else { rejected = true; return }
+                        else { blockInput(); return }
                     default: break
                     }
                     switch e.type {

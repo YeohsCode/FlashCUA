@@ -23,15 +23,12 @@ def synthetic(x, y, confirmed=False):
 
 
 async def probe(instance, cfg, x, y):
-    system, tools = gui.prompt(True, cfg.voice, point_tools=cfg.point_tools, marks=cfg.marks)
+    system, tools = gui.prompt(True, cfg.voice, point_tools=cfg.point_tools, marks=cfg.marks, only_marks=cfg.only_marks)
     raw = [synthetic(x, y, value) for value in (False, True)]
     if cfg.marks or cfg.only_marks:
         from omni.marks import label
         labelled = [label(image) for image in raw]
         raw = [image for image, boxes in labelled]
-        if cfg.only_marks:
-            system += "画面上的黄色小标签是位置编号。要单击时请用 click_mark 选择目标旁边的编号。"
-            tools[0] = gui.function("click_mark", "单击指定黄色编号对应的目标中心", {"id": {"type": "integer"}})
         report(labels=[(key, mark.x, mark.y) for key, mark in labelled[0][1].items()])
     payload = wire.init(system, tools, audio=cfg.voice, slices=cfg.slices, budget=cfg.budget or None)
     images = [wire.jpeg(image) for image in raw]

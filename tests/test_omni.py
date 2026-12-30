@@ -306,6 +306,17 @@ class DuplexSafety(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.link.rows[0][0], wire.COMMAND)
         self.assertEqual(len(self.link.rows), 1)
 
+    async def test_restrict_single_clicks_to_labelled_positions(self):
+        _, tools = gui.prompt(True, False, only_marks=True)
+        names = {item["function"]["name"] for item in tools}
+        self.assertIn("click_mark", names)
+        self.assertNotIn("click", names)
+        self.s.o.update(marks=True, only_marks=True)
+        self.tool("begin")
+        self.tool("done")
+        self.assertFalse(self.link.rows)
+        self.assertEqual(self.s.events[-1]["content"]["status"], "mark_required")
+
     async def test_stale_after_scene_change(self):
         self.tool("begin")
         self.frame(1, 101., value=100)

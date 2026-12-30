@@ -14,6 +14,7 @@ async def serve():
     parser.add_argument("--voice", action="store_true", help="generate speech and allow the mic button")
     parser.add_argument("--slices", type=int, choices=range(1, 10), default=1)
     parser.add_argument("--budget", type=int, choices=range(1, 46), help="non-spoken tokens per second")
+    parser.add_argument("--only-marks", action="store_true", help="use visual labels for all single clicks")
     parser.add_argument("--marks", action="store_true", help="experimental visual region labels on model input")
     parser.add_argument("--point-tools", action="store_true", help="use one strict (x,y) field per location")
     parser.add_argument("--window-mode", choices=["capacity", "kv_surgery"], default="kv_surgery")
@@ -30,7 +31,7 @@ async def serve():
     await serve_local(parser, "minicpmo55", omni=dict(
         execute=args.allow_input, voice=args.voice, slices=args.slices, dump=False,
         mode=args.window_mode, high=args.high, low=args.low, budget=args.budget,
-        point_tools=args.point_tools, marks=args.marks))
+        point_tools=args.point_tools, marks=args.marks or args.only_marks, only_marks=args.only_marks))
 
 
 if __name__ == "__main__":

@@ -56,6 +56,7 @@ final class Session {
         lock.withLock { stamp > 0 && intent == stamp && !closed }
     }
     var onVoiceError: (() -> Void)?
+    var onBlocked: (() -> Void)?
     func microphone(_ listening: Bool) {
         onset = SpeechOnset()
         ctrl(lock.withLock { mic.change(listening, at: Clock.ms()) })
@@ -222,7 +223,11 @@ final class Session {
                         return self.lock.withLock { self.windowFrames.version(n, frame: frame) == version }
                     }, refused: {
                         guard self.hands.pointerOnly else { return }
-                        self.ctrl(["error": "capture changed or action interrupted", "act": Int(n), "did": Int(n), "done": Clock.ms()])
+                        let blocked = self.hands.blockedByPolicy
+                        if blocked { self.interrupt(stop: true) }
+                        self.ctrl(["error": blocked ? "protected target" : "capture changed or action interrupted",
+                                   "act": Int(n), "did": Int(n), "done": Clock.ms()])
+                        if blocked { self.onBlocked?() }
                     }) { done in
                         self.ctrl(["did": Int(n), "got": t, "done": done])
                         self.lock.withLock {

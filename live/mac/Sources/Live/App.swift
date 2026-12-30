@@ -351,6 +351,12 @@ import SwiftUI
             self.beginRequest()
             self.result = ""; self.words = t; self.fresh = true; self.state = .working
         } }
+        s.onBlocked = { [weak s] in Task { @MainActor in
+            guard let s, self.session === s, self.desktop else { return }
+            self.stopped = true
+            self.toggle()
+            self.problem = "Paused. Input to a protected window was blocked."
+        } }
         s.onVoiceError = { [weak s] in Task { @MainActor in
             guard let s, self.session === s, self.local != nil, self.mic else { return }
             self.mute()
@@ -410,7 +416,7 @@ import SwiftUI
         if session != nil { say(t) } else { pending = pending.map { $0 + "\n" + t } ?? t; result = ""; words = t; if state == .off { mic = false; toggle() } }
     }
     private func beginRequest() {
-        if problem.hasPrefix("Stopped at the ") || problem == "Stopped for your input" || (local?.omni == true && problem.hasPrefix("Paused.")) { problem = "" }
+        if problem.hasPrefix("Stopped at the ") || problem == "Stopped for your input" || (desktop && problem.hasPrefix("Paused.")) { problem = "" }
         if !mic { micSays(nil) }
         if state != .working && pending == nil {
             startedAt = Clock.ms()
@@ -644,7 +650,7 @@ struct Pill: View {
         .fixedSize().onGeometryChange(for: CGSize.self, of: { $0.size }) { s in if !preview { LiveApp.fit(s) } }
         .environment(\.colorScheme, .dark)
         .animation(.spring(response: 0.32, dampingFraction: 0.86), value: wide).animation(.spring(response: 0.3, dampingFraction: 0.8), value: working).animation(.easeOut(duration: 0.2), value: m.chip?.0).animation(.easeOut(duration: 0.2), value: m.result)
-        .onChange(of: working) { active in
+        .onChange(of: working) { _, active in
             if active && m.desktop && m.local?.execute != false { showingWindow = false }
         }
         .contextMenu { Button("Quit Live") { NSApp.terminate(nil) } }

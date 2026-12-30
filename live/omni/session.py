@@ -191,6 +191,8 @@ class Duplex(FrameReceiver):
             return self._reject(call_id, gui.parse_failure(ev["error"]))
         call = ev.get("call")
         selected = None
+        if self.o.get("only_marks") and type(call) is dict and call.get("name") in ("click", "propose"):
+            return self._reject(call_id, "mark_required")
         if self.o.get("marks") and type(call) is dict and call.get("name") in ("click_mark", "propose_mark"):
             from .marks import resolve
             latest = Source.capture(self.latest, self.intent) if self.latest else None
@@ -204,7 +206,8 @@ class Duplex(FrameReceiver):
             return self._reject(call_id, "invalid_arguments")
         if action.kind == "propose" and not self.o["execute"]:
             self.log.append(dict(proposal=1, at=now(), frame=source.frame))
-            self._send(omni_at=self.intent, proposal=action.message)
+            message = action.message if not selected else f"#{call['arguments']['id']} → {action.message}"
+            self._send(omni_at=self.intent, proposal=message)
             return self._answer(call_id, "observation_only")
         if not self.o["execute"]:
             return self._reject(call_id, "observation_only")
@@ -359,7 +362,7 @@ class Duplex(FrameReceiver):
             await ws.send_json(protocol.append(name, pcm, image))
             if self.counter % 10 == 0:
                 print(f"o5 units={self.counter} committed={self.committed} frames={frame.n+1} "
-                      f"actions={self.n} gaps={self.audio.gaps}", flush=True)
+                      f"actions={self.n} gaps={self.audio.gaps} labels={len(origin.marks or {})}", flush=True)
 
     async def exchange(self, ws):
         self.next_unit = self.committed = 0

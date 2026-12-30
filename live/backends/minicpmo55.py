@@ -33,7 +33,7 @@ def bind(runtime, options, previous=None):
 
 def payload(config):
     system, tools = gui.prompt(config["execute"], config["voice"], point_tools=config.get("point_tools", False),
-                               marks=config.get("marks", False))
+                               marks=config.get("marks", False), only_marks=config.get("only_marks", False))
     return protocol.init(system, tools, audio=config["voice"], slices=config["slices"], budget=config.get("budget"))
 
 

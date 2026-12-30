@@ -35,7 +35,8 @@ POINTER = {"click": "单击", "double": "双击", "right": "右击", "move": "�
 POINT = {"point": {"type": "string", "description": "中心坐标 x,y，两个0到999之间的整数"}}
 
 
-def prompt(execute, voice, *, point_tools=False, marks=False):
+def prompt(execute, voice, *, point_tools=False, marks=False, only_marks=False):
+    marks = marks or only_marks
     pos = POINT if point_tools else XY
     end = {"end": {"type": "string", "description": "终点(x,y)"}} if point_tools else {"x2": POS, "y2": POS}
     marker = "click_mark" if execute else "propose_mark"
@@ -43,7 +44,7 @@ def prompt(execute, voice, *, point_tools=False, marks=False):
              "编号可能随画面变化。先确认当前目标再选择。") if marks else ""
     markers = [function(marker, "选择可见黄色编号对应的目标中心", {"id": {"type": "integer"}})] if marks else []
     if not execute:
-        return CONTEXT + OBSERVE + guide, markers + [function("propose", "指出可见目标的位置，不执行动作", pos)]
+        return CONTEXT + OBSERVE + guide, markers if only_marks else markers + [function("propose", "指出可见目标的位置，不执行动作", pos)]
     tools = [function(name, label + "可见位置", pos) for name, label in POINTER.items()]
     tools += [
         function("drag", "从起点拖到终点", pos | end),
@@ -55,7 +56,10 @@ def prompt(execute, voice, *, point_tools=False, marks=False):
     if voice:
         tools.append(function("voice_intent", "判断用户插话的意图", {
             "intent": {"type": "string", "enum": ["task", "question", "stop", "noise"]}}))
-    return CONTEXT + POLICY + guide + (VOICE if voice else ""), markers + tools
+    if only_marks:
+        tools = [tool for tool in tools if tool["function"]["name"] != "click"]
+        guide = "画面上的黄色小标签是位置编号。要单击时请用 click_mark 选择目标旁边的编号。"
+    return CONTEXT + POLICY + (VOICE if voice else "") + guide, markers + tools
 
 
 @dataclass(frozen=True)
