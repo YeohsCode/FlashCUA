@@ -38,8 +38,8 @@ live/mac/.build/LivePreview.app/Contents/MacOS/LivePreview app \
 ```
 
 1. **Observe** 只接受提问和位置提议。面板发送文字后开始采集。眼睛按钮显示实际采集的预览，预览和 Live 自身不会被回采。前台应用名仅供用户核对。
-2. **Control** 由服务端的 `--allow-input` 显式开启。可在客户端加 `--allow-apps com.example.Editor,com.apple.dock --protect-open`，将接收范围限制为列出的应用，保护面板启动前已经存在的普通窗口。替换示例 ID 后再运行。列表只在投递时检查，不会选中、打开或定位目标。Dock 仍可能启动其他程序。窗口身份和几何检查无法保证所有弹窗、菜单或文档内编辑的安全。首次对受保护窗口的动作会触发暂停。用户手动输入时活动任务停止。
-3. **语音** 在服务端加 `--voice` 启用语音生成和麦克风按钮。未点 Talk 时发送静音。麦克风需用户在面板开启，Mute 关闭采集。可在工作时继续输入文字。检测到语音先撤销排队动作和播放，再由模型区分指令、追问、停止和噪声。真实环境下的回声与识别情况见实测表。
+2. **Control** 由服务端的 `--allow-input` 显式开启。可在客户端加 `--allow-apps com.example.Editor,com.apple.dock --protect-open`，将接收范围限制为列出的应用，保护面板启动前已经存在的普通窗口。替换示例 ID 后再运行。列表只在投递时检查，不会选中、打开或定位目标。允许 Dock 参与时，从其他应用出发的首次启动可能打开错误应用。限制到一个目标应用和 Dock 时，进入该目标后禁止再次点启动器。前台离开允许范围后自动暂停，不能因切回来而自行恢复。窗口身份和几何检查无法保证所有弹窗、菜单或文档内编辑的安全。首次对受保护窗口的动作会触发暂停。用户手动输入时活动任务停止。
+3. **语音** 在服务端加 `--voice` 启用语音生成和麦克风按钮。未点 Talk 时发送静音。麦克风需用户在面板开启，Mute 关闭采集。可在工作时继续输入文字。检测到语音先撤销排队动作和播放，再由模型区分指令、追问、停止和噪声。在客户端环境设置 `LIVE_AUDIO_METRICS=1` 可查看音频排队、播放、非静音回调、取消耗时和采样点数，不保留声音。系统播放回调无法证明用户实际听见，或证明外放回声已消除。
 4. **Stop** 撤销动作，仍允许观察。**Pause** 关闭采集、播放和本次连接。过载和断流也会暂停。再发送请求会开新连接。测试结束先暂停、退出面板，再在服务终端发送中断信号。保留用户应用和文稿。切回 [Qwen4 MLX](MLX.md) 时用 `live/mlx.sh serve --desktop` 和相同的客户端桌面参数，启动时显式指定 `--engine "Qwen4 · MLX"`。没有自动回退。
 
 ## 模型输入与调试
@@ -47,6 +47,7 @@ live/mac/.build/LivePreview.app/Contents/MacOS/LivePreview app \
 - Swift 采集主屏视频，Rust QUIC 经本机回环传输增量帧。Python 持续还原画面。官方 O5 双工每秒接收一个单元，包括最新完整图像、16 kHz 单声道音频、文字和工具反馈。客户端每 100 ms 采集不代表模型每秒消费 10 张图。语音返回 24 kHz 有序 PCM，播放使用可取消的 360 ms 缓冲。
 - WebSocket 会话维持模型原生 KV。上下文 16,384，默认 `kv_surgery`，高低阈值为 10,500 和 6,100 个实际占用单元。工具参数生成期间延后裁剪。普通更正保留已提交历史，停止和新连接隔离任务。声线缓存独立于任务 KV。
 - `--slices` 控制视觉切片参数。值 2 在本机主屏上可能产生 3 个视觉块。默认 1。`--budget` 设置每秒非语音解码上限，省略时采用官方默认。`--point-tools` 让一个位置使用单一严格的坐标字段。`--marks` 实验性地从本帧像素提取轮廓，给模型输入加可选编号。`--only-marks` 要求单击或只读提议使用编号，双击、右击等仍需坐标。`--gallery` 把同帧全部候选放大到桌面图像下方，要求单击通过编号选择，执行器只接受原桌面坐标。模型仍需选择目标。编号或附近画面变化则丢弃。预览始终显示未经加标的原始视频。
+- 同一会话中的新文字或语音起点用带 `live-cut-` 事件 ID 的 `input.standalone_event` 表达。上个发言未结束时，引擎在该秒按照 FC 协议封闭旧发言，返回 `live_interrupted`。服务保留更正和历史，拒收旧单元和收尾单元的动作及尾音。启动时强制校验 `live_interrupt` 能力。升级此补丁需要重新执行 `live/build_omni.sh`。
 - 可选 `--screen-text` 让模型直接提出完整文字标签，再由机器上的 Apple Vision 对 Live 解码得到的原始 RGB 像素做精确匹配。模型须自己选择目标和原文。识别不连接应用、文件或控件树，也不把识别出的所有屏幕文字发送给模型。重名、部分匹配、低置信度、局部内容变化或过期时拒绝。开启这一项时在内存中最多额外保留最近 4 个单元的原始图像引用，断开时清空。小字号可在客户端改用 `--size 2560x1472`，对照时记录分辨率。
 - 只接收完整且通过校验的工具调用。投递、失败、画面变化、模型自报和人工整题核验分开统计。仅有画面变化也无法证明编辑正确。默认服务日志不记录正文、音视频、工具参数或模型思考。不要在日常桌面上打开引擎原始诊断。
 - [双工基准](../tests/bench_omni.py)只用合成图形和系统合成音频，还需要 ffmpeg 和本地 Tingting 声线。[图形定位诊断](../tests/bench_omni_tools.py)使用程序生成的图形和内存反馈，不连接客户端或实际输入设备。二者都不能用于生成或验收 PPT。
@@ -54,5 +55,8 @@ live/mac/.build/LivePreview.app/Contents/MacOS/LivePreview app \
 ```sh
 .venv/bin/python -B -m unittest tests.test_omni
 .venv/bin/python -B tests/bench_omni.py --seconds 300 --window kv_surgery --high 10500 --low 6100 --fc
+.venv/bin/python -B tests/bench_omni_interrupt.py --baseline
+.venv/bin/python -B tests/bench_omni_interrupt.py
+.venv/bin/python -B tests/bench_omni_interrupt.py --speech
 .venv/bin/python -B tests/bench_omni_tools.py --slices 1 --budget 22 --cases 3 --marks
 ```

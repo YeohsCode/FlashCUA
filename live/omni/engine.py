@@ -93,7 +93,7 @@ class Engine:
                 raise RuntimeError("session handshake failed")
             if self.fc:
                 config = event["session_config"]
-                if (event.get("model_family") != "o5" or
+                if (event.get("model_family") != "o5" or event.get("live_interrupt") != 1 or
                         config["input_mode"] != payload["input_mode"] or
                         config["unit_policy"]["unit_sec"] != 1 or
                         config["generate_audio"] != payload["generate_audio"] or

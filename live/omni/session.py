@@ -103,7 +103,7 @@ class Duplex(FrameReceiver):
         self.log.append(dict(submitted=at, got=received, intention=at, voice=int(voice)))
         if text or voice:
             content = "语音插话" if voice else "用户输入\n" + text
-            self.events.append(protocol.standalone(f"live-{at:.6f}", content))
+            self.events.append(protocol.standalone(f"live-cut-{at:.6f}", content))
         self.wake.set()
 
     def _say(self, received, at, text):
@@ -290,7 +290,7 @@ class Duplex(FrameReceiver):
                 raise ValueError("unmatched O5 input")
             self.next_unit += 1
             source = self.inflight.pop(name)
-            if any(e.get("event_id") == f"live-{self.intent:.6f}"
+            if any(e.get("event_id") == f"live-cut-{self.intent:.6f}"
                    for e in ev.get("standalone_events", ())):
                 self.accepted = self.intent
             if self.accepted != source.intent:
@@ -315,6 +315,16 @@ class Duplex(FrameReceiver):
         elif typ == "response.tool_call.done":
             self._call(ev, source, label_result)
         elif typ == "response.spoken.end":
+            if ev.get("reason") == "live_interrupted":
+                if not source:
+                    raise ValueError("unmatched interruption")
+                # Keep the accepted correction and KV for subsequent units.
+                # This unit only closes a previous speech turn. T2W may emit
+                # its final audio after the following unit has already begun.
+                source.intent = 0.
+                self.response_intent = 0.
+                self.log.append(dict(unit=unit, at=now(), interrupted=1))
+                return
             # An observation can start with speech before the actual proposal.
             # A partial transcript or a "listen" transition is not a reply.
             if (ev.get("reason") == "turn_eos" and not self.o["execute"] and source and

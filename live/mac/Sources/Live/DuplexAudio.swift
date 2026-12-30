@@ -72,6 +72,17 @@ final class DuplexAudio {
     private var listening = false
     private var playID = 0
     var onFailure: (() -> Void)?
+    // Numeric playback evidence only. An AVAudioEngine callback does not
+    // establish that the user heard any output or that acoustic echo was absent.
+    private let metrics = ProcessInfo.processInfo.environment["LIVE_AUDIO_METRICS"] == "1"
+    private var rendered = 0
+    private var peakPending = 0
+    private var nonSilentPlayed = false
+    private func measure(_ event: StaticString, _ ms: Double, _ samples: Int) {
+        guard metrics else { return }
+        print("audio event=\(event) ms=\(Int(ms.rounded())) samples=\(samples)")
+        fflush(stdout)
+    }
 
     func microphone(_ receive: @escaping (AVAudioPCMBuffer, Double) -> Void) throws {
         try queue.sync {
@@ -122,10 +133,21 @@ final class DuplexAudio {
     }
 
     func cancel(_ stamp: Double, close: Bool = false) {
+        let requested = Clock.ms()
         queue.async {
+            let pending = self.sequence.pending
+            let previous = self.sequence.intent
             self.sequence.reset(stamp)
             self.playID &+= 1
             self.player?.stop()
+            if previous > 0 {
+                self.measure("cancel", Clock.ms()-requested, pending)
+                self.measure("played", Clock.ms()-previous, self.rendered)
+                self.measure("peak", Clock.ms()-previous, self.peakPending)
+            }
+            self.rendered = 0
+            self.peakPending = 0
+            self.nonSilentPlayed = false
             if close { self.releaseGraph() }
         }
     }
@@ -155,7 +177,10 @@ final class DuplexAudio {
                         channel[i] = Float(raw.loadUnaligned(fromByteOffset: 12+i*2, as: Int16.self)) / 32768
                     }
                 }
+                let audible = self.metrics && (0..<n).contains { abs(channel[$0]) > 0.003 }
+                self.peakPending = max(self.peakPending, self.sequence.pending)
                 if first {
+                    self.measure("queued", Clock.ms()-stamp, n)
                     self.playID &+= 1
                     if player.isPlaying { player.stop() }
                 }
@@ -163,7 +188,17 @@ final class DuplexAudio {
                 player.scheduleBuffer(buffer, completionCallbackType: .dataPlayedBack) { [weak self] _ in
                     guard let self else { return }
                     self.queue.async {
-                        if self.playID == playback { self.sequence.played(stamp, n) }
+                        if self.playID == playback {
+                            self.sequence.played(stamp, n)
+                            self.rendered += n
+                            if audible && !self.nonSilentPlayed {
+                                self.nonSilentPlayed = true
+                                self.measure("non_silent", Clock.ms()-stamp, self.rendered)
+                            }
+                            if self.sequence.pending == 0 {
+                                self.measure("drained", Clock.ms()-stamp, self.rendered)
+                            }
+                        }
                     }
                 }
                 if first {
@@ -174,6 +209,7 @@ final class DuplexAudio {
                               self.sequence.pending > 0, let player = self.player,
                               self.engine?.isRunning == true else { return }
                         player.play()
+                        self.measure("started", Clock.ms()-stamp, self.sequence.pending)
                     }
                 }
             } catch {

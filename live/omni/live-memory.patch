@@ -18,15 +18,16 @@
  }
  
  std::string TempMediaFiles::write_audio_wav(const std::string & b64, const std::string & temp_dir, int counter) {
-@@ -2047,6 +2058,7 @@
+@@ -2047,6 +2058,8 @@
              cfg["unit_policy"] = std::move(policy);
              created["session_config"] = std::move(cfg);
          }
 +        created["live_memory_media"] = 1;
++        created["live_interrupt"] = 1;
          send_event(created);
      }
      append_frame_metrics(metrics_csv, 0, "init",
-@@ -2329,27 +2341,6 @@
+@@ -2329,27 +2342,6 @@
  
              stamp_input(); // frame queued: /live can tell idle from stalled
              const int input_index = ++msg_counter;
@@ -54,7 +55,7 @@
              const std::string input_id = parsed_input.input_id.empty()
                  ? ("unit_" + std::to_string(response_seq)) : parsed_input.input_id;
  
-@@ -2363,7 +2354,7 @@
+@@ -2363,7 +2355,7 @@
                  if (max_slice < 1 && session_max_slice >= 1) {
                      max_slice = session_max_slice;
                  }
@@ -63,7 +64,7 @@
                      close_reason = "prefill_failed";
                      goto cleanup;
                  }
-@@ -2371,7 +2362,6 @@
+@@ -2371,7 +2363,6 @@
              const auto t_prefill_end = std::chrono::steady_clock::now();
              const double prefill_ms = elapsed_ms(t_prefill_start, t_prefill_end);
              stamp_progress(); // prefill finished
@@ -71,7 +72,7 @@
  
              // The dedicated FC writer streams events while this handler waits for
              // both segments. Only a successful non-spoken decode commits the unit.
-@@ -2415,6 +2405,9 @@
+@@ -2415,6 +2406,9 @@
                  return;
              }
              {
@@ -81,7 +82,7 @@
                  // Per-Unit metrics event on the FC realtime stream.
                  const int steps = octx->fc_last_non_spoken_steps.load(std::memory_order_relaxed);
                  json m;
-@@ -2432,6 +2425,9 @@
+@@ -2432,6 +2426,9 @@
                  m["prefill_submit_ms"] = prefill_ms;
                  m["generate_ms"] = generate_ms;
                  m["kv_cache_length"] = octx->n_past;
@@ -91,7 +92,7 @@
                  m["non_spoken_steps"] = steps >= 0 ? json(steps) : json();
                  m["cost_llm_ms"] = nullptr;
                  m["cost_tts_prep_ms"] = nullptr;
-@@ -2764,7 +2760,6 @@
+@@ -2764,7 +2761,6 @@
              }
  
              stamp_input(); // frame queued: /live can tell idle from stalled
@@ -99,16 +100,17 @@
              int input_index = ++msg_counter;
              double prefill_ms = 0.0;
              int turn_vision_slices = parsed_input.video_frames_b64.empty() ? 0 : 1;
-@@ -2787,18 +2782,6 @@
+@@ -2786,19 +2782,7 @@
+                 }
                  return ev;
              };
- 
+-
 -            // Write audio to temp WAV
 -            if (!parsed_input.audio_b64.empty()) {
 -                tmp_files.audio_path = TempMediaFiles::write_audio_wav(
 -                    parsed_input.audio_b64, temp_dir, input_index);
 -            }
--
+ 
 -            // Write first video frame to temp image
 -            if (!parsed_input.video_frames_b64.empty()) {
 -                tmp_files.image_path = TempMediaFiles::write_image_jpeg(
@@ -118,7 +120,7 @@
              // Prefill
              {
                  int max_slice = parsed_input.max_slice_nums;
-@@ -2807,9 +2790,7 @@
+@@ -2807,9 +2791,7 @@
                  }
                  const auto t_prefill_start = std::chrono::steady_clock::now();
                  std::lock_guard<std::mutex> lock(octx_mutex);
@@ -129,7 +131,7 @@
                      close_reason = "prefill_failed";
                      goto cleanup;
                  }
-@@ -2817,11 +2798,6 @@
+@@ -2817,11 +2799,6 @@
              }
              stamp_progress(); // prefill finished
  
@@ -152,15 +154,14 @@
      print_with_timestamp("TTS thread (O5 duplex) started\n");
      ctx_omni->tts_state_reset_request = false;
      reset_talker();
-@@ -9037,12 +9035,7 @@
-                               ",\"turn_start\":" + (turn_start ? "true" : "false") +
+@@ -9038,11 +9036,6 @@
                                ",\"end_of_turn\":" + (end_of_turn ? "true" : "false") +
                                ",\"tokens\":" + duplex_trace_arr(tokens) + "}");
--        }
+         }
 -        if (!ctx_omni->duplex_unit_cb && !item->text.empty()) {
 -            FILE * f = fopen((dbg_dir + "/llm_text.txt").c_str(), "a");
 -            if (f) { fprintf(f, "%s\n", item->text.c_str()); fclose(f); }
-         }
+-        }
 -
          if (bench) {
              uint64_t h = 14695981039346656037ULL;
@@ -174,7 +175,50 @@
                      const int base = ctx->duplex_mode && event->round_idx < 0
                              ? ctx->wav_turn_base.load() : std::max(0, event->round_idx) * 1000;
                      auto path = dir + "/wav_" + std::to_string(base + wav_index++) + ".wav";
-@@ -13756,7 +13749,13 @@
+@@ -13325,13 +13318,33 @@
+ 
+     // start this unit's generated span; clear half-done state from a failed prior unit
+     o5_window_reset_gen(ctx_omni);
++
++    // A local correction is an upstream event, never model-generated text.
++    // With an open turn the FC protocol forces Speak on the following unit.
++    // End that turn legally (Speak, SpokenTurnEos, SpokenSlotEos), preserving
++    // already committed context. Let the talker finish its own accounting;
++    // the Live receiver discards this unit including its asynchronous tail.
++    const auto & live_events = ctx_omni->fc_unit_standalone_event_ids;
++    const bool live_cut = ctx_omni->fc_fsm->snapshot().turn_open &&
++        std::any_of(live_events.begin(), live_events.end(), [](const std::string & id) {
++            return id.rfind("live-cut-", 0) == 0;
++        });
+ 
+     for (int j = 0; j < max_new; j++) {
+         if (ctx_omni->break_event.load() || ctx_omni->session_stop_event.load()) break;
+         if (!ctx_omni->fc_protocol_error.empty()) return false;
+ 
+         llama_token id = -1;
+-        if (!fc_next_token(ctx_omni, params, id, "ai_spoken_slot")) {
++        if (live_cut && j == 1) {
++            const auto boundary = omni::fc::Sym::SpokenTurnEos;
++            if (!is_speaking || !fc_sync_history(ctx_omni) ||
++                !ctx_omni->fc_fsm->options().model_has(boundary)) {
++                return false;
++            }
++            id = omni::fc::token_id(ctx_omni->fc_token_ids, boundary);
++            if (id < 0) return false;
++            ctx_omni->duplex_generated_tokens.push_back(id);
++        } else if (!fc_next_token(ctx_omni, params, id, "ai_spoken_slot")) {
+             return false;
+         }
+         sampled.push_back(id);
+@@ -13454,6 +13467,7 @@
+     ev.type = omni::fc::FcOutputEventType::SpokenEnd;
+     ev.unit_index = ctx_omni->fc_unit_index;
+     ev.reason = is_listen ? "listen" : (turn_eos ? "turn_eos" : (pad ? "tts_pad" : "slot_eos"));
++    if (live_cut) ev.reason = "live_interrupted";
+     ev.full_text = text;
+     fc_emit(ctx_omni, std::move(ev));
+ 
+@@ -13756,7 +13770,13 @@
              std::chrono::high_resolution_clock::now() - t_ns0).count();
          print_with_timestamp("[prof] llm decode (fc non-spoken) n_past=%d->%d tokens=%d ms=%.1f steps=%d\n",
                               n_past_ns0, n_past_after_decode, n_past_after_decode - n_past_ns0, ns_ms, used);
@@ -189,7 +233,7 @@
      }
      return true;
  }
-@@ -14712,6 +14711,19 @@
+@@ -14712,6 +14732,19 @@
  // ============================================================================
  // ===== END DUPLEX PIPELINE ==================================================
  // ============================================================================
@@ -209,7 +253,7 @@
  
  bool stream_prefill(struct omni_context * ctx_omni, std::string aud_fname, std::string img_fname, int index, int max_slice_nums, std::string text) {
  
-@@ -14904,6 +14916,8 @@
+@@ -14904,6 +14937,8 @@
                  LOG_ERR("O5 FC: system prefill failed\n");
                  return false;
              }
@@ -218,7 +262,7 @@
              ctx_omni->ctx_prefix_len = ctx_omni->n_past;
              ctx_omni->ctx_previous_tokens.clear();
              ctx_omni->ctx_previous_text.clear();
-@@ -15963,23 +15977,7 @@
+@@ -15963,24 +15998,8 @@
          }
      }
  
@@ -239,10 +283,11 @@
 -            fclose(f);
 -        }
 -    }
-+
  
++
      auto * sess = new DuplexSession();
      sess->running.store(true);
+     sess->debug_dir = debug_dir.empty() ? std::string("./") : debug_dir;
 --- a/tools/omni/omni.h
 +++ b/tools/omni/omni.h
 @@ -1054,6 +1054,10 @@

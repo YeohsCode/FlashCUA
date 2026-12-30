@@ -194,7 +194,7 @@ class DuplexSafety(unittest.IsolatedAsyncioTestCase):
     def start(self, unit, intent):
         self.s.inflight[str(unit)] = Source.capture(self.s.latest, intent)
         self.s._handle(dict(type="response.unit.started", unit_index=unit, input_id=str(unit),
-                            standalone_events=[{"event_id": f"live-{intent:.6f}"}]))
+                            standalone_events=[{"event_id": f"live-cut-{intent:.6f}"}]))
 
     def tool(self, part, unit=0, ident="a", name="click", args=None):
         self.s._handle(dict(type="response.tool_call." + part, tool_call_id=ident, unit_index=unit,
@@ -226,6 +226,25 @@ class DuplexSafety(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.s.events[-1], protocol.result("a", dict(status="delivered",
                           screen_changed=True, needs_visual_check=True)))
         self.assertNotIn("任务", json.dumps(server.timings(self.s.log), ensure_ascii=False))
+
+    async def test_correction_suppresses_overlap_and_late_vocoder_pcm(self):
+        self.s._say(now(), 60., "correction")
+        self.assertEqual(self.s.events[-1]["event_id"], "live-cut-60.000000")
+        self.start(1, 60.)
+        self.s._handle(dict(type="response.spoken.end", reason="live_interrupted", unit_index=1))
+        self.start(2, 60.)
+        pcm = protocol.encode(np.ones(480, dtype="<f4"))
+        for stale in (0,1):
+            self.s._handle(dict(type="response.spoken.delta", unit_index=stale, audio=pcm))
+            for phase in ("begin", "done"):
+                self.tool(phase, stale, f"stale-{stale}")
+        self.assertFalse(self.link.rows)
+        self.s._handle(dict(type="response.spoken.delta", unit_index=2, audio=pcm))
+        self.assertEqual(self.link.rows[0][0], wire.SPEECH)
+        self.assertEqual(PLAY.unpack_from(self.link.rows[0][1]), (60., 0))
+        for phase in ("begin","done"):
+            self.tool(phase, 2, "after")
+        self.assertEqual(self.link.rows[1][0], wire.COMMAND)
 
     async def test_late_arguments_after_text_correction(self):
         self.tool("begin")
