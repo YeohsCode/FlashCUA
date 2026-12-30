@@ -203,6 +203,42 @@ class ZoomSession(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(result[0], "ax_not_editable")
             self.assertFalse(self.commands())
 
+    async def test_editable_click_requires_fresh_video_and_live_focus(self):
+        from omni.accessibility import Hit
+        for case in ("fresh", "stale", "focus_moved", "corrected"):
+            self.setup_session()
+            s = self.s
+            s.ax = MagicMock(protected=True)
+            s.ax.locate.return_value = Hit("editor", "AXLayoutItem", (120, 84, 88, 26), binding="one")
+            s._handle(self.ev, await s._label_result(self.ev))
+            self.assertEqual(len(self.commands()), 1)
+            self.assertEqual(s.delivery.binding, "one")
+            s.delivery.done = 102.
+            s.latest.n, s.latest.t, s.latest.acted = 1, 103., 1
+            s._check_delivery()
+            s.units[1] = Source.capture(s.latest, s.intent)
+            s.ax.read.return_value = dict(status="ok", window=True, protected=False, secure=False,
+                focus="AXTextArea", display=[1280, 736], bundle="editor", focusBox=[210, 109, 88, 26],
+                binding="one", sameEditor=True, sameWindow=True)
+            await s._ax_feedback(s.units[1])
+            self.assertEqual(s.ax.read.call_count, 1)
+            s.ax.read.return_value["sameEditor"] = case != "focus_moved"
+            s.calls["b"] = s.units[0 if case == "stale" else 1]
+            event = dict(self.ev, tool_call_id="b", unit_index=1,
+                         call=dict(name="type_text", arguments={"text": "sample"}))
+            result = await s._label_result(event)
+            if case == "corrected":
+                s._say(now(), 12., "different task")
+            s._handle(event, result)
+            self.assertEqual(len(self.commands()), 2 if case == "fresh" else 1, case)
+            if case == "fresh":
+                self.assertEqual(s.delivery.binding, "one")
+            elif case == "stale":
+                self.assertEqual(s.events[-1]["content"]["status"], "ax_stale_frame")
+            elif case == "focus_moved":
+                self.assertEqual(s.events[-1]["content"]["reason"], "wrong_editor")
+            self.assertEqual(s.icon_attempts, 0)
+
     async def test_standard_read_only_ax_proposal_has_no_marker_id(self):
         from omni.accessibility import Hit
         self.setup_session()

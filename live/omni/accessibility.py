@@ -17,6 +17,7 @@ class Hit:
     role: str
     box: tuple[int, int, int, int]
     parent: bool = False
+    binding: str = ""
 
 
 def project(record, size):
@@ -30,7 +31,39 @@ def project(record, size):
     box = (round(x*sx), round(y*sy), round(w*sx), round(h*sy))
     if min(box[2:]) < 3:
         raise ValueError("ax_too_small")
-    return Hit(record["bundle"], record["role"], box, record.get("parent", False))
+    return Hit(record["bundle"], record["role"], box, record.get("parent", False), record.get("binding", ""))
+
+
+EDITORS = frozenset({"AXTextField", "AXTextArea", "AXComboBox", "AXTextView"})
+
+
+def focus_status(state, size, field, bundle, binding=""):
+    """Verify the actual keyboard destination. Use geometry for visual clicks."""
+    if state.get("status") != "ok" or (bundle and state.get("bundle") != bundle):
+        return "wrong_app"
+    if not state.get("window") or state.get("protected", True):
+        return "protected_window"
+    if state.get("secure", True):
+        return "secure"
+    if binding:
+        if state.get("binding") != binding:
+            return "target_changed"
+        if not state.get("sameWindow"):
+            return "wrong_window"
+    if state.get("focus") not in EDITORS:
+        return "not_editing"
+    if binding and not state.get("sameEditor"):
+        return "wrong_editor"
+    try:
+        focused = project(dict(state, box=state["focusBox"], role=state["focus"]), size)
+    except (KeyError, TypeError, ValueError):
+        return "invalid_bounds"
+    if not binding:
+        x, y = field[:2]
+        u, v, w, h = focused.box
+        if abs(x-u) > w/2 or abs(y-v) > h/2:
+            return "wrong_editor"
+    return "ready"
 
 
 def _load():

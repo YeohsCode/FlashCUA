@@ -91,6 +91,21 @@ private func dock(_ target: String, _ scope: String) -> Record {
 // serializes queries. Compare identities, never titles or file paths.
 private var originalWindows: [AXUIElement] = []
 
+// One opaque identity for the latest named editor. Never expose an AX object,
+// window name or field value to the model. Replacing the target revokes it.
+private struct EditorBinding {
+    let token = UUID().uuidString
+    let window: AXUIElement
+    let node: AXUIElement
+    let editor: AXUIElement?
+    func matches(_ focus: AXUIElement) -> Bool {
+        if CFEqual(focus, node) || editor.map({ CFEqual(focus, $0) }) == true { return true }
+        // Composite controls can create a fresh inner editor on activation.
+        return axNode(axAttr(focus, "AXParent")).map { CFEqual($0, node) } == true
+    }
+}
+private var boundEditor: EditorBinding?
+
 // A protected window cannot receive input. For an already selected, unique
 // menu item, only admit an explicit new-document command. No coordinates,
 // action sequence, shortcut or menu labels are supplied to the model here.
@@ -141,7 +156,19 @@ private func inspect(_ op: String, _ target: String, _ scope: String) -> Record 
             }
             if old && !safeOutsideDocument(node) { return ["status": "protected"] }
             guard front()?.1 == id else { return ["status": "outside_scope"] }
-            return point(node, rect, id)
+            var response = point(node, rect, id)
+            if let role = response["role"] as? String, role == "AXLayoutItem" || axEditorRoles.contains(role) {
+                guard let window, let current = axNode(axAttr(app, "AXFocusedWindow")),
+                      CFEqual(window, current) else { return ["status": "unverified"] }
+                let child = role == "AXLayoutItem" ?
+                    (axAttr(node, "AXChildren") as? [AXUIElement])?.first(where: {
+                        axAttr($0, "AXRole") as? String == "AXTextArea"
+                    }) : nil
+                let binding = EditorBinding(window: window, node: node, editor: child)
+                boundEditor = binding
+                response["binding"] = binding.token
+            }
+            return response
         } catch { return ["status": "unverified"] }
     }
     // Never return the document title, field value, URL, or contents.
@@ -149,6 +176,11 @@ private func inspect(_ op: String, _ target: String, _ scope: String) -> Record 
     var result: Record = ["status": "ok", "bundle": id, "window": window != nil, "protected": old,
                           "focus": focused.flatMap { axAttr($0, "AXRole") as? String } ?? "",
                           "secure": focused.flatMap { axAttr($0, "AXSubrole") as? String } == "AXSecureTextField"]
+    if let binding = boundEditor {
+        result["binding"] = binding.token
+        result["sameWindow"] = window.map { CFEqual(binding.window, $0) } ?? false
+        result["sameEditor"] = focused.map { binding.matches($0) } ?? false
+    }
     if let edit = focused, let rect = axRect(edit) {
         result["focusBox"] = [rect.midX, rect.midY, rect.width, rect.height]
         result["display"] = [CGDisplayBounds(CGMainDisplayID()).width, CGDisplayBounds(CGMainDisplayID()).height]

@@ -7,11 +7,11 @@ private let axContainers: Set<String> = [
     "AXWindow", "AXSheet", "AXDrawer", "AXPopover", "AXGroup", "AXSplitGroup",
     "AXToolbar", "AXTabGroup", "AXRadioGroup", "AXMenuBar", "AXMenu", "AXScrollArea", "AXLayoutArea"
 ]
-private let axControls: Set<String> = [
+let axEditorRoles: Set<String> = ["AXTextField", "AXTextArea", "AXComboBox", "AXTextView"]
+private let axControls = Set([
     "AXMenuBarItem", "AXMenuItem", "AXButton", "AXCheckBox", "AXRadioButton",
-    "AXPopUpButton", "AXMenuButton", "AXDisclosureTriangle", "AXTab", "AXLayoutItem",
-    "AXTextField", "AXTextArea"
-]
+    "AXPopUpButton", "AXMenuButton", "AXDisclosureTriangle", "AXTab", "AXLayoutItem"
+]).union(axEditorRoles)
 
 private func axLiteral(_ s: String) -> String {
     s.precomposedStringWithCanonicalMapping.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -125,7 +125,7 @@ func visibleAXNames(_ app: AXUIElement, menusOnly: Bool = false) -> [String] {
                safeOutsideDocument(item), let name = axAttr(item, "AXTitle") as? String { menu.append(name) }
             return true
         }
-        let field = ["AXLayoutItem", "AXTextField", "AXTextArea"].contains(role)
+        let field = role == "AXLayoutItem" || axEditorRoles.contains(role)
         guard field || (names.count < 16 && ["AXMenuBarItem", "AXButton", "AXMenuButton", "AXCheckBox"].contains(role)),
               axAttr(item, "AXEnabled") as? Bool != false,
               let box = axRect(item), axCenterHits(item, box) else { return true }

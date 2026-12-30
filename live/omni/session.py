@@ -9,6 +9,8 @@ from dataclasses import dataclass
 import wire
 from session import FrameReceiver, now
 from . import gui, protocol
+from .accessibility import EDITORS, focus_status
+from .pacing import TypedPacer
 from .timeline import ACTION, BLOCK, PLAY, AudioWindow, Repetition, Source, pixels
 
 
@@ -24,6 +26,7 @@ class Delivery:
     bundle: str = ""
     menu: str = ""
     field: tuple | None = None
+    binding: str = ""
 
 
 class StopRun(RuntimeError):
@@ -234,6 +237,7 @@ class Duplex(FrameReceiver):
             self.log.append(dict(executed=pending.number, frame=frame.n, changed=int(changed),
                                  confirm_ms=frame.t-pending.done, age_ms=pending.done-pending.source.captured))
         self.delivery = None
+        self.wake.set()
 
     def _answer(self, call_id, status, **fields):
         self.events.append(protocol.result(call_id, dict(status=status, **fields)))
@@ -297,9 +301,16 @@ class Duplex(FrameReceiver):
             return self._reject(call_id, "wait_for_application")
         if self.ax and label_result and label_result[0].startswith("ax_"):
             if label_result[0] != "ax_hit":
-                self.icon_attempts += 1
-                if self.icon_attempts >= 8:
-                    raise StopRun("target_not_found")
+                if label_result[0] == "ax_not_editable":
+                    reason = label_result[1]
+                    self.log.append(dict(rejected=1, at=now()))
+                    print(f"o5 rejected=ax_not_editable reason={reason} unit={self.next_unit-1}", flush=True)
+                    return self._answer(call_id, "ax_not_editable", reason=reason,
+                                        instruction="正文未输入。先在新画面中选择正确的编辑区，确认进入编辑后再输入。")
+                if label_result[0] not in ("ax_not_ready", "ax_stale_frame"):
+                    self.icon_attempts += 1
+                    if self.icon_attempts >= 8:
+                        raise StopRun("target_not_found")
                 if label_result[0] in ("ax_already_front", "ax_protected", "ax_unverified") and label_result[1]:
                     self.log.append(dict(rejected=1, at=now()))
                     print(f"o5 rejected={label_result[0]} choices={len(label_result[1])}", flush=True)
@@ -525,10 +536,12 @@ class Duplex(FrameReceiver):
         self.delivery = Delivery(call_id, self.n, source, action, now(), bundle=ax_hit.bundle if ax_hit else "", menu=menu)
         if self.ax and prior and action.kind == "type":
             self.delivery.bundle, self.delivery.field = prior.bundle, prior.field
+            self.delivery.binding = prior.binding
         if ax_hit:
             self.icon_attempts = 0
-            if ax_hit.role in ("AXLayoutItem", "AXTextArea", "AXTextField"):
+            if ax_hit.role == "AXLayoutItem" or ax_hit.role in EDITORS:
                 self.delivery.field = ax_hit.box
+                self.delivery.binding = ax_hit.binding
             if ax_hit.role == "AXDockItem":
                 self.ax_pending = ax_hit.bundle
                 self.ax_launch = self.n
@@ -570,11 +583,14 @@ class Duplex(FrameReceiver):
             if not source or unit != self.committed:
                 raise ValueError("unmatched O5 commit")
             self.committed += 1
+            self.wake.set()
             self.log.append(dict(unit=unit, frame=source.frame, end=now()))
         elif typ == "response.unit.metrics":
             self.log.append(dict(unit=unit, kv=ev.get("kv_cache_length"),
                                  slices=ev.get("vision_slices"), ms=ev.get("wall_clock_ms"),
-                                 cells=ev.get("live_kv_cells")))
+                                 cells=ev.get("live_kv_cells"), queue_ms=ev.get("queue_wait_ms"),
+                                 prefill_ms=ev.get("prefill_submit_ms"), generate_ms=ev.get("generate_ms"),
+                                 non_spoken_steps=ev.get("non_spoken_steps")))
         elif typ == "response.tool_call.begin":
             self.calls.setdefault(ev["tool_call_id"], source)
         elif typ == "response.tool_call.done":
@@ -630,24 +646,19 @@ class Duplex(FrameReceiver):
             return "ax_not_ready", None
         if name == "type_text":
             if not self.proof or not self.proof.field:
-                return "ax_not_editable", None
+                return "ax_not_editable", "no_field_click"
             proof = self.proof
+            if original.acted != self.n or original.captured < getattr(proof, "done", 0):
+                return "ax_stale_frame", None
+            # Acknowledged delivery does not establish text focus. Check again
+            # immediately before input, even after a positive view update.
+            started = now()
             state = await asyncio.to_thread(self.ax.read, "state")
-            if (state["status"] != "ok" or not state["window"] or state["protected"] or state["secure"]
-                    or state["focus"] not in ("AXTextField", "AXTextArea", "AXComboBox", "AXTextView")):
-                return "ax_not_editable", None
-            if (self.proof is not proof or (proof.bundle and proof.bundle != state["bundle"])
-                    or "focusBox" not in state):
-                return "ax_not_editable", None
-            from .accessibility import project
-            try:
-                focused = project(dict(state, box=state["focusBox"], role=state["focus"]), original.size)
-            except ValueError:
-                return "ax_not_editable", None
-            x, y = proof.field[:2]
-            u, v, w, h = focused.box
-            if abs(x-u) > w/2 or abs(y-v) > h/2:
-                return "ax_not_editable", None
+            if self.proof is not proof or original.intent != self.intent or self.lost:
+                return "ax_not_ready", None
+            status = self._focus(proof, state, original.size, started)
+            if status != "ready":
+                return "ax_not_editable", status
             return None
         field = "name" if name == "find_app" else "target"
         args = call.get("arguments")
@@ -717,6 +728,16 @@ class Duplex(FrameReceiver):
         self._send(omni_at=self.intent, spoken=f" 〔AXMenuItem · {proof.menu[:36]}〕")
         self._dispatch(proof.call, origin, click, hit)
 
+    def _focus(self, proof, state, size, started):
+        status = focus_status(state, size, proof.field, proof.bundle, getattr(proof, "binding", ""))
+        elapsed = now() - started
+        self.log.append(dict(focus_ms=elapsed, focus_ok=int(status == "ready")))
+        role = state.get("focus", "")
+        if role not in EDITORS and role not in ("AXScrollArea", "AXLayoutItem", "AXWindow", "AXButton"):
+            role = "other"
+        print(f"o5 focus={status} role={role} ms={elapsed:.0f}", flush=True)
+        return status
+
     async def _ax_feedback(self, origin):
         proof = self.proof
         observe = not self.o["execute"]
@@ -740,6 +761,20 @@ class Duplex(FrameReceiver):
         if proof.menu:
             return await self._opened_menu(proof, origin)
         pending = self.ax_pending
+        # A target's controls were already presented before the click. Query
+        # its keyboard destination without traversing the entire window again.
+        if proof.field:
+            started = now()
+            state = await asyncio.to_thread(self.ax.read, "state")
+            if (self.proof is not proof or origin.intent != self.intent or self.lost or
+                    self.terminal or self.closed or not self.enabled):
+                return
+            status = self._focus(proof, state, origin.size, started)
+            self.ax_checked = proof.number
+            note = ("所选编辑区已取得输入焦点。需要填写时调用 type_text。" if status == "ready" else
+                    "所选区域尚未确认可编辑，请核对焦点和新画面。")
+            self.events.append(protocol.standalone(f"live-ax-{self.intent:.6f}-{proof.number}", note))
+            return
         state = await asyncio.to_thread(self.ax.read, "names", "",
                                         pending or proof.bundle)
         if (self.proof is not proof or self.n != proof.number or origin.intent != self.intent or
@@ -909,27 +944,40 @@ class Duplex(FrameReceiver):
             self.events.append(protocol.standalone(f"live-view-{self.intent:.6f}-{self.counter}", note))
 
     async def _write(self, ws):
-        deadline = now() + 1000
+        start = now()
+        deadline = start + 1000
+        # With no microphone, sample the continuous Live stream only as fast
+        # as the decoder can consume it. Voice must keep its PCM clock.
+        pace = None if self.o["voice"] else TypedPacer(start)
         while not self.closed and not self.restart:
             self.wake.clear()
-            remaining = deadline - now()
+            current = now()
+            if self.delivery and current - self.delivery.sent > 4000:
+                raise StopRun("no_receipt")
+            pending = self.counter - self.committed
+            try:
+                remaining = (pace.wait_ms(current, pending, blocked=bool(self.delivery))
+                             if pace else deadline - current)
+            except TimeoutError:
+                raise StopRun("overloaded") from None
             if remaining > 0:
                 try:
                     await asyncio.wait_for(self.wake.wait(), remaining/1000)
                 except asyncio.TimeoutError:
                     pass
                 continue
-            if self.counter - self.committed >= 3 or remaining < -1500:
+            if not pace and (pending >= 3 or remaining < -1500):
                 raise StopRun("overloaded")
             frame = self.latest
             if self.lost or frame is None or now() - frame.at > 1200:
                 raise StopRun("no_video")
-            if self.delivery and now() - self.delivery.sent > 4000:
-                raise StopRun("no_receipt")
             # Client audio and frame timestamps share the same monotonic clock.
-            pcm = self.audio.take(frame.t + deadline - frame.at)
+            pcm = protocol.SILENCE
+            if not pace:
+                pcm = self.audio.take(frame.t + deadline - frame.at)
+                deadline += 1000
+            sampled_action = self.n
             origin = Source.capture(frame, self.intent)
-            deadline += 1000
             image = await asyncio.to_thread(self._image, origin, frame)
             if self.restart or self.closed:
                 return
@@ -945,6 +993,11 @@ class Duplex(FrameReceiver):
                         break
             if self.restart or self.closed:
                 return
+            if pace and (self.delivery or sampled_action != self.n or origin.intent != self.intent or
+                         not pace.fresh(now(), frame.at) or self.lost):
+                # AX feedback may itself have sent a verified menu click.
+                # Don't consume an ID or replay this view after a slow lookup.
+                continue
             if self.o.get("screen_text") or self.zoom or self.ax:
                 # Four recent source units. Keep no pixels on disk.
                 self.images[origin.frame] = pixels(frame)
@@ -952,6 +1005,8 @@ class Duplex(FrameReceiver):
                     self.images.pop(next(iter(self.images)))
             self.inflight[name] = origin
             self.counter += 1
+            if pace:
+                pace.sent(now())
             await ws.send_json(protocol.append(name, pcm, image))
             if self.counter % 10 == 0:
                 print(f"o5 units={self.counter} committed={self.committed} frames={frame.n+1} "
