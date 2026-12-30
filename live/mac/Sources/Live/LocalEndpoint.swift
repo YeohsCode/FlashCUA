@@ -23,14 +23,22 @@ struct LocalEndpoint: Decodable {
         while let flag = iterator.next() {
             guard seen.insert(flag).inserted else { return false }
             switch flag {
-            case "--desktop", "--require-access", "--typed-only": continue
-            case "--window", "--endpoint", "--size", "--tick", "--engine":
+            case "--desktop", "--require-access", "--typed-only", "--protect-open": continue
+            case "--window", "--endpoint", "--size", "--tick", "--engine", "--allow-apps":
                 guard let value = iterator.next(), !value.isEmpty, !value.hasPrefix("--") else { return false }
+                if flag == "--allow-apps" {
+                    let ids = value.split(separator: ",", omittingEmptySubsequences: false)
+                    guard ids.allSatisfy({ id in
+                        id.contains(".") && id.allSatisfy { $0.isLetter || $0.isNumber || ".-".contains($0) }
+                    }) else { return false }
+                }
                 if flag == "--tick", !(Double(value).map { (1...60000).contains($0) } ?? false) { return false }
             default: return false
             }
         }
-        return seen.contains("--endpoint") && (seen.contains("--desktop") != seen.contains("--window"))
+        return seen.contains("--endpoint") && (seen.contains("--desktop") != seen.contains("--window")) &&
+            (!seen.contains("--allow-apps") || seen.contains("--desktop")) &&
+            (!seen.contains("--protect-open") || seen.contains("--allow-apps"))
     }
 
     static func read(_ path: String) -> LocalEndpoint? {

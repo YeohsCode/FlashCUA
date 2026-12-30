@@ -1,4 +1,4 @@
-"""Start Live on this Mac with local MLX weights, typed input, and no desktop access."""
+"""Start Live on this Mac with local MLX weights, typed input, and an explicit window or desktop client."""
 
 import argparse
 import asyncio
@@ -15,7 +15,13 @@ async def serve():
         epilog="Set MLX_MODEL to the local model folder. Optional: LIVE_PORT (9000), "
                "LIVE_RUN (live/.run), LIVE_OPTIONS (JSON object).")
     parser.add_argument("command", nargs="?", default="serve", choices=["serve"])
-    parser.parse_args()
+    parser.add_argument("--desktop", action="store_true", help="describe the visible desktop to the model")
+    if parser.parse_args().desktop:
+        import json
+        options = json.loads(os.environ.get("LIVE_OPTIONS") or "{}")
+        if not isinstance(options, dict):
+            parser.error("LIVE_OPTIONS must be an object")
+        os.environ["LIVE_OPTIONS"] = json.dumps(dict(options, desktop=True))
     model = Path(os.environ.get("MLX_MODEL", "")).expanduser().resolve()
     if not os.environ.get("MLX_MODEL") or not (model / "config.json").is_file():
         parser.error("MLX_MODEL must be a local directory containing config.json")

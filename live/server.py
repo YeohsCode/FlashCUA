@@ -36,7 +36,7 @@ def timings(log):
     keys = set("n frame t_cap got start p first end v tokens prompt cached cut est "
                "redo rtt clock offset utc_base_ms did done at ms prepared shrunk submitted stopped "
                "key_action pointer_action text_action token_limit "
-               "unit intention captured lag_ms delivery_ms pending_ms queue_ms kv cells "
+               "proposal spoken final claimed unit intention captured lag_ms delivery_ms pending_ms queue_ms kv cells "
                "chunks interrupted rejected executed duplicate voice sequence changed "
                "capture_count age_ms audio_ms confirm_ms gaps dropped slices step".split())
     out = []

@@ -144,3 +144,67 @@ struct DesktopStamp: Equatable {
         return true
     }
 }
+
+/// A local veto, never an input to inference. Test runs can limit which apps
+/// may receive input without selecting, opening or locating anything for the model.
+enum DesktopGuard {
+    private static let denied: Set<String> = [
+        "com.apple.securityagent", "com.apple.authorizationhost", "com.apple.securityuiagent",
+        "com.apple.usernotificationcenter", "com.apple.notificationcenterui",
+        "com.apple.systempreferences", "com.apple.systemsettings", "com.apple.loginwindow",
+        "com.apple.keychainaccess", "com.apple.passwords", "com.apple.terminal",
+        "com.googlecode.iterm2", "com.apple.scripteditor2", "com.mitchellh.ghostty", "dev.warp.warp-stable"
+    ]
+    static func permits(_ bundle: String?, owner: String, keyboard: Bool, allow: Set<String>?) -> Bool {
+        guard !["UserNotificationCenter", "SecurityAgent", "SecurityUIAgent",
+                "CoreServicesUIAgent", "loginwindow", "NotificationCenter"].contains(owner) else { return false }
+        let id = bundle?.lowercased()
+        if let id, denied.contains(id) || id.hasPrefix("com.apple.security.") { return false }
+        if keyboard && id == "com.apple.dock" { return false }
+        guard let allow else { return true }
+        guard let id else { return false }
+        return allow.contains(id)
+    }
+
+    /// Protect old documents by their original window IDs, even when minimized.
+    /// No names or locations are forwarded to the model.
+    static func existing(allowed: Set<String>) -> Set<CGWindowID>? {
+        guard let list = CGWindowListCopyWindowInfo(.optionAll, kCGNullWindowID) as? [[String: Any]] else { return nil }
+        return Set(list.compactMap { info -> CGWindowID? in
+            guard info[kCGWindowLayer as String] as? Int == 0,
+                  let pid = info[kCGWindowOwnerPID as String] as? pid_t,
+                  let app = NSRunningApplication(processIdentifier: pid), app.activationPolicy == .regular,
+                  let id = app.bundleIdentifier?.lowercased(), allowed.contains(id) else { return nil }
+            return info[kCGWindowNumber as String] as? CGWindowID
+        })
+    }
+
+    static func permitsKeyboard(allow: Set<String>?, protected: Set<CGWindowID>) -> Bool {
+        guard let app = NSWorkspace.shared.frontmostApplication, app.processIdentifier != getpid() else { return false }
+        if !protected.isEmpty {
+            guard let top = WindowBinding.visible(app.processIdentifier).first,
+                  !protected.contains(top.id) else { return false }
+        }
+        return permits(app.bundleIdentifier, owner: app.localizedName ?? "", keyboard: true, allow: allow)
+    }
+
+    static func permits(point: CGPoint, allow: Set<String>?, protected: Set<CGWindowID>) -> Bool {
+        guard let entries = CGWindowListCopyWindowInfo(.optionOnScreenOnly, kCGNullWindowID) as? [[String: Any]] else { return false }
+        for info in entries {
+            guard let bounds = info[kCGWindowBounds as String] as? NSDictionary,
+                  let frame = CGRect(dictionaryRepresentation: bounds), frame.contains(point),
+                  let pid = info[kCGWindowOwnerPID as String] as? pid_t,
+                  (info[kCGWindowAlpha as String] as? Double ?? 1) > 0 else { continue }
+            if pid == getpid() {
+                // The full-screen cursor overlay is transparent to input, the panel is not.
+                if info[kCGWindowLayer as String] as? Int == NSWindow.Level.screenSaver.rawValue { continue }
+                return false
+            }
+            guard let id = info[kCGWindowNumber as String] as? CGWindowID, !protected.contains(id) else { return false }
+            let owner = info[kCGWindowOwnerName as String] as? String ?? ""
+            let bundle = NSRunningApplication(processIdentifier: pid)?.bundleIdentifier
+            return permits(bundle, owner: owner, keyboard: false, allow: allow)
+        }
+        return false
+    }
+}

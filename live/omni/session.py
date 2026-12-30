@@ -23,6 +23,10 @@ class Delivery:
     error: bool = False
 
 
+class StopRun(RuntimeError):
+    """Only accepts internal, non-content diagnostics."""
+
+
 class Duplex(FrameReceiver):
     timestamp_logs = False
     optional_audio = False
@@ -40,7 +44,7 @@ class Duplex(FrameReceiver):
         self.audio = AudioWindow()
         self.intent = 0.
         self.enabled = self.await_voice = self.restart = self.terminal = False
-        self.counter = self.sequence = self.n = 0
+        self.counter = self.sequence = self.n = self.next_unit = 0
         self.delivery = None
         self.events = deque()
         self.calls, self.finished = {}, set()
@@ -135,6 +139,8 @@ class Duplex(FrameReceiver):
             pending = self.delivery
             pending.error = "error" in msg
             pending.done = float(msg["done"])
+            print(f"o5 receipt={pending.number} rejected={int(pending.error)} "
+                  f"elapsed_ms={pending.done-self.intent:.0f}", flush=True)
             self.log.append(dict(did=pending.number, done=pending.done, got=received,
                                  rejected=int(pending.error), delivery_ms=received-pending.sent))
             self._check_delivery()
@@ -162,6 +168,7 @@ class Duplex(FrameReceiver):
 
     def _reject(self, call_id, reason):
         self.log.append(dict(rejected=1, at=now()))
+        print(f"o5 rejected={reason} unit={self.next_unit-1}", flush=True)
         self._answer(call_id, reason)
 
     def _call(self, ev, source):
@@ -181,6 +188,7 @@ class Duplex(FrameReceiver):
         except ValueError:
             return self._reject(call_id, "invalid_arguments")
         if action.kind == "propose" and not self.o["execute"]:
+            self.log.append(dict(proposal=1, at=now(), frame=source.frame))
             self._send(omni_at=self.intent, proposal=action.message)
             return self._answer(call_id, "observation_only")
         if not self.o["execute"]:
@@ -199,6 +207,7 @@ class Duplex(FrameReceiver):
         if self.delivery:
             return self._reject(call_id, "pending_delivery")
         if action.kind == "finish":
+            self.log.append(dict(final=1, at=now(), claimed=int(action.status == "done")))
             self.enabled = False
             self.terminal = True
             self._send(omni_at=self.intent, outcome=action.status, summary=action.message)
@@ -215,6 +224,8 @@ class Duplex(FrameReceiver):
         if self.repeat.blocked(action.program):
             return self._reject(call_id, "no_visible_effect_change_approach")
         self.n += 1
+        print(f"o5 command={self.n} unit={self.next_unit-1} frame={source.frame} "
+              f"type={action.kind} age_ms={now()-source.received:.0f}", flush=True)
         self.delivery = Delivery(call_id, self.n, source, action, now())
         self.log.append(dict(n=self.n, frame=source.frame, t_cap=source.captured,
                              first=now(), intention=self.intent,
@@ -261,6 +272,7 @@ class Duplex(FrameReceiver):
             if not source or not self.intent or source.intent != self.intent or self.restart:
                 return
             if text := protocol.spoken(ev):
+                self.log.append(dict(unit=unit, at=now(), spoken=1))
                 self._send(omni_at=self.intent, spoken=text)
             if self.o["voice"] and ev.get("audio"):
                 pcm = protocol.speech(ev)
@@ -291,12 +303,12 @@ class Duplex(FrameReceiver):
                     pass
                 continue
             if self.counter - self.committed >= 3 or remaining < -1500:
-                raise RuntimeError("O5 overloaded")
+                raise StopRun("overloaded")
             frame = self.latest
             if self.lost or frame is None or now() - frame.at > 1200:
-                raise RuntimeError("video unavailable")
+                raise StopRun("no_video")
             if self.delivery and now() - self.delivery.sent > 4000:
-                raise RuntimeError("missing input receipt")
+                raise StopRun("no_receipt")
             # Client audio and frame timestamps share the same monotonic clock.
             pcm = self.audio.take(frame.t + deadline - frame.at)
             origin = Source.capture(frame, self.intent)
@@ -351,7 +363,8 @@ class Duplex(FrameReceiver):
             raise
         except Exception as exc:
             # Third-party exceptions and raw WS bodies may contain user content.
-            print(f"O5 session stopped ({type(exc).__name__})", flush=True)
+            reason = str(exc) if isinstance(exc, StopRun) else type(exc).__name__
+            print(f"O5 session stopped ({reason})", flush=True)
             self._send(stuck=True)
         finally:
             self.closed = True

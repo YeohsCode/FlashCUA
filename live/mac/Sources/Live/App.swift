@@ -73,6 +73,15 @@ import SwiftUI
             ears.duplex = audio
         }
         hands = Hands(area: { [eyes] in eyes.area }, pid: testWindow, dry: local?.execute == false, pointerOnly: local != nil || testWindow != nil)
+        if desktop, let names = opt("allow-apps") {
+            hands.allowedApps = Set(names.lowercased().split(separator: ",").map(String.init))
+            if args.contains("--protect-open") {
+                guard let ids = DesktopGuard.existing(allowed: hands.allowedApps ?? []) else {
+                    fail("Unable to protect existing windows")
+                }
+                hands.protectedWindows = ids
+            }
+        }
         let d = UserDefaults.standard
         if let boundApp {
             hands.window = { [eyes] in eyes.window }
@@ -292,7 +301,8 @@ import SwiftUI
                 } else if event["halted"] as? Bool == true {
                     self.state = .ready
                 } else if let p = event["proposal"] as? String {
-                    self.action = "Proposed " + p
+                    self.result = "Proposed " + p + " / 999"
+                    self.state = .ready
                 } else if let spoken = event["spoken"] as? String {
                     if self.fresh { self.words = ""; self.fresh = false }
                     self.words = String((self.words + spoken).suffix(350))
@@ -482,6 +492,12 @@ struct Pill: View {
     var preview = false                                       // (pictures of it: as if the pointer were on it, and the field in use)
     @FocusState private var focused: Bool
     @State private var showingWindow = false
+    private var previewWidth: CGFloat {
+        guard m.desktop, m.local?.execute == false, let screen = NSScreen.screens.first else { return 544 }
+        let available = screen.visibleFrame
+        return min(CGFloat(Eyes.w), available.width * 0.85,
+                   max(260, available.height - 210) * CGFloat(Eyes.w) / CGFloat(Eyes.h))
+    }
     @State private var hover = false
     private var editing: Bool { focused || (preview && !m.typed.isEmpty) }
     private var wide: Bool { editing || !m.typed.isEmpty }
@@ -535,7 +551,7 @@ struct Pill: View {
                         HStack(spacing: 7) {
                             Circle().fill(working ? Color.green : (m.stopped || m.failed) ? Color.orange : Color.gray)
                                 .frame(width: 6, height: 6)
-                            Text(engine).fontWeight(.semibold)
+                            Text(engine).fontWeight(.semibold).lineLimit(1).fixedSize()
                             if m.desktop {
                                 Image(systemName: m.state == .off ? "display" : "rectangle.dashed.badge.record")
                                     .accessibilityLabel(m.state == .off ? "Paused" : "Screen sharing")
@@ -574,7 +590,8 @@ struct Pill: View {
                                 Text("Waiting for video").font(.system(size: 13)).foregroundStyle(.white)
                             }
                         }
-                        .frame(width: 544, height: 313).background(Color.black.opacity(0.86))
+                        .frame(width: previewWidth, height: previewWidth * CGFloat(Eyes.h) / CGFloat(Eyes.w))
+                        .background(Color.black.opacity(0.86))
                         .clipShape(RoundedRectangle(cornerRadius: 10))
                         .overlay(RoundedRectangle(cornerRadius: 10).strokeBorder(Color.white.opacity(0.26)))
                         .allowsHitTesting(false)
@@ -584,7 +601,7 @@ struct Pill: View {
                     HStack(alignment: .firstTextBaseline, spacing: 8) {
                         // A response can be a plan or a question. A finished turn
                         // alone provides no evidence of a completed desktop task.
-                        if m.testWindow != nil && !m.failed {
+                        if (m.testWindow != nil || m.desktop) && !m.failed {
                             Image(systemName: "bubble.left.fill").font(.system(size: 13))
                                 .foregroundStyle(Color.secondary).accessibilityLabel("Model response")
                         } else {
@@ -611,6 +628,9 @@ struct Pill: View {
         .fixedSize().onGeometryChange(for: CGSize.self, of: { $0.size }) { s in if !preview { LiveApp.fit(s) } }
         .environment(\.colorScheme, .dark)
         .animation(.spring(response: 0.32, dampingFraction: 0.86), value: wide).animation(.spring(response: 0.3, dampingFraction: 0.8), value: working).animation(.easeOut(duration: 0.2), value: m.chip?.0).animation(.easeOut(duration: 0.2), value: m.result)
+        .onChange(of: working) { active in
+            if active && m.desktop && m.local?.execute != false { showingWindow = false }
+        }
         .contextMenu { Button("Quit Live") { NSApp.terminate(nil) } }
     }
 }

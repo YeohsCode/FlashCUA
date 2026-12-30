@@ -17,7 +17,7 @@ def grammar(source):
     return "\n".join(f"{name} ::= {rule}" for name, rule in rules.items())
 
 
-def system():
+def system(*, desktop=False):
     # Preserve Live's framing and coordinate conventions. Omit documentation
     # of unavailable tools and waiting examples that recommend shortcuts.
     prompt = (Path(__file__).parents[1] / "prompt.txt").read_text().strip()
@@ -32,4 +32,11 @@ def system():
         "Click the visible controls to confirm, cancel and change tools. "
         "Do not run code or commands. Do not open unrelated private files.",
     )
+    if desktop:
+        head = head.replace(
+            "in the current application window.",
+            "on the visible desktop. You can open apps by clicking their visible icons. "
+            "Use a new document for new work. Preserve all existing documents and drafts. "
+            "Never grant permissions or change system settings. Do not send, buy or delete anything.",
+        )
     return head + drag + "\n" + text + "{TIME}"

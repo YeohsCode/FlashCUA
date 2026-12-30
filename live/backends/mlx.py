@@ -99,7 +99,7 @@ class Session(session.Session):
         if int(self.o.get("max_tokens", 1500)) <= 1:
             raise ValueError("Live reserves max_tokens=1 for prefill")
         # Keep the prompt and grammar in agreement, even after a live option update.
-        self.o.update(one=True, words=False, system=pointer.system())
+        self.o.update(one=True, words=False, system=pointer.system(desktop=self.o.get("desktop") is True))
         super()._settings()
         if self.ctx.format != "qwen4" or self.ctx.pad != self.frames.engine.pad:
             raise ValueError("MLX requires Qwen4 chat and vision tokens")

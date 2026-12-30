@@ -25,7 +25,19 @@ for invalid in [["--desktop"], ["--relay", "remote"], ["--tick", "nan"], ["--fuz
                 ["--shots", "x"], ["--hear", "x"], ["--say", "x"], ["--hid"], endpoint] {
     precondition(!launches(["--desktop"] + invalid))
 }
-print("Passed explicit desktop/window scope and local CLI checks")
+precondition(launches(["--desktop", "--allow-apps", "com.example.Editor,com.apple.dock"]))
+precondition(!launches(["--desktop", "--allow-apps", ","]))
+precondition(!launches(["--window", "10", "--allow-apps", "com.example.Editor"]))
+precondition(!launches(["--desktop", "--protect-open"]))
+precondition(launches(["--desktop", "--allow-apps", "com.example.Editor", "--protect-open"]))
+let whitelist: Set<String> = ["com.example.editor", "com.apple.dock"]
+precondition(DesktopGuard.permits("com.example.Editor", owner: "Editor", keyboard: true, allow: whitelist))
+precondition(!DesktopGuard.permits("other.app", owner: "Other", keyboard: false, allow: whitelist))
+precondition(!DesktopGuard.permits(nil, owner: "UserNotificationCenter", keyboard: false, allow: nil))
+precondition(!DesktopGuard.permits("com.apple.SecurityAgent", owner: "", keyboard: false, allow: nil))
+precondition(!DesktopGuard.permits("com.apple.dock", owner: "Dock", keyboard: true, allow: whitelist))
+precondition(DesktopGuard.permits("com.apple.dock", owner: "Dock", keyboard: false, allow: whitelist))
+print("Passed explicit desktop/window scope, permission veto and local CLI checks")
 
 let parent = CGRect(x: 100, y: 341, width: 1600, height: 900)
 let sheet = CGRect(x: 470, y: 567, width: 860, height: 448)

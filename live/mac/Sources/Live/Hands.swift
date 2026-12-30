@@ -9,6 +9,8 @@ final class Hands {
     var window: (() -> WindowBinding?)?
     var canPost: (() -> Bool)?
     let pointerOnly: Bool
+    var allowedApps: Set<String>?
+    var protectedWindows = Set<CGWindowID>()
     private var target: WindowBinding?
     private var desktopFrameValid: (() -> Bool)?
     private var desktopRelease: CGEventType?
@@ -118,6 +120,15 @@ final class Hands {
                     desktopRelease = nil
                 } else {
                     guard inputCurrent else { rejected = true; return }
+                    switch e.type {
+                    case .leftMouseDown, .rightMouseDown, .otherMouseDown, .scrollWheel, .leftMouseDragged:
+                        guard DesktopGuard.permits(point: e.type == .scrollWheel ? at : e.location, allow: allowedApps, protected: protectedWindows)
+                        else { rejected = true; return }
+                    case .keyDown:
+                        guard DesktopGuard.permitsKeyboard(allow: allowedApps, protected: protectedWindows)
+                        else { rejected = true; return }
+                    default: break
+                    }
                     switch e.type {
                     case .keyDown: desktopRelease = .keyUp
                     case .leftMouseDown: desktopRelease = .leftMouseUp
