@@ -245,6 +245,46 @@ precondition(retired.wait(timeout: .now() + 3) == .success)
 precondition(refused == 3 && delivered == 1)
 print("Passed dry desktop cancellation, input policy and ordered receipt checks")
 
+// Test the actual Hands.point path without moving the pointer or sending events.
+// Coordinates are ideal pixel centres supplied by the test, not model predictions.
+func checkDesktopMapping(area: CGRect, frame: (Int, Int), units: (Int, Int)) {
+    let dry = Hands(area: { area }, dry: true, pointerOnly: true)
+    let ux = Double(units.0), uy = Double(units.1)
+    let sx = Double(frame.0-1), sy = Double(frame.1-1)
+    dry.units = (ux, uy)
+    var maxX = 0.0, maxY = 0.0, count = 0
+    let done = DispatchSemaphore(value: 0)
+    func project(_ x: Double, _ y: Double) {
+        let ix = Int((x*ux/sx).rounded()), iy = Int((y*uy/sy).rounded())
+        dry.run(.event("click", [String(ix),String(iy)], []), valid: { true },
+                refused: { preconditionFailure("dry coordinate refused") }) { _ in
+            let p = dry.pointer
+            let dx = (p.x-area.minX)*sx/(area.width-1) - x
+            let dy = (p.y-area.minY)*sy/(area.height-1) - y
+            maxX = max(maxX, abs(dx))
+            maxY = max(maxY, abs(dy))
+            count += 1
+        }
+    }
+    // The two axes are independent. Sweep every pixel of both, and the corners.
+    for i in 0..<frame.0 { project(Double(i), floor(sy/2)) }
+    for i in 0..<frame.1 { project(floor(sx/2), Double(i)) }
+    for x in [0,sx] { for y in [0,sy] { project(x,y) } }
+    dry.afterInputs { _ in done.signal() }
+    precondition(done.wait(timeout: .now()+10) == .success)
+    precondition(count == frame.0 + frame.1 + 4)
+    precondition(maxX <= sx/(2*ux)+1e-7 && maxY <= sy/(2*uy)+1e-7)
+    if (frame.0-1,frame.1-1) == units { precondition(max(maxX,maxY) < 1e-7) }
+    print(String(format: "Mapping %dx%d units %d,%d cases %d max pixel error %.4f,%.4f",
+                 frame.0, frame.1, units.0, units.1, count, maxX, maxY))
+}
+let monitor = CGRect(x: 0, y: 0, width: 2560, height: 1440)
+checkDesktopMapping(area: monitor, frame: (1280,736), units: (1279,735))
+checkDesktopMapping(area: monitor, frame: (1280,736), units: (999,999))
+checkDesktopMapping(area: monitor, frame: (2560,1472), units: (999,999))
+checkDesktopMapping(area: CGRect(x: -1512,y: 43,width: 1512,height: 982),
+                    frame: (1280,736), units: (999,999))
+
 // Like PanelTests, stay on the main actor for this whole check and cancel
 // the queued connection before it can start. Never instantiate a panel.
 MainActor.assumeIsolated {

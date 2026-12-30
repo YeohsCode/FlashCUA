@@ -9,6 +9,7 @@ from PIL import Image, ImageDraw
 from bench_omni import engine, report, wire
 from omni import gui
 
+REQUEST = "只点击画面里的红色圆形，确认它变绿后结束任务。"
 DISTRACTORS = [(160, 200), (450, 400), (950, 140), (1200, 610)]
 
 
@@ -36,7 +37,6 @@ async def probe(instance, cfg, x, y):
     images = [wire.jpeg(image) for image in raw]
     confirmed = False
     replies = []
-    request = "只点击画面里的红色圆形，确认它变绿后结束任务。"
     async with instance.connect(payload) as ws:
         t = time.monotonic()
         elapsed = lambda: round(time.monotonic() - t, 3)
@@ -49,7 +49,7 @@ async def probe(instance, cfg, x, y):
                 while replies:
                     await ws.send_json(replies.pop(0))
                 if i == 0:
-                    await ws.send_json(wire.standalone("live-1", "用户输入\n"+request))
+                    await ws.send_json(wire.standalone("live-1", "用户输入\n"+REQUEST))
                 await ws.send_json(wire.append(str(i), wire.SILENCE, images[confirmed]))
 
         async def read():
@@ -105,17 +105,55 @@ async def probe(instance, cfg, x, y):
         report(hit=confirmed, calls=len(calls), elapsed=elapsed())
 
 
+def targets(cfg):
+    if cfg.seed is None:
+        return [(944, 546), (284, 342), (698, 173)][:cfg.cases]
+    rng = np.random.default_rng(cfg.seed)
+    spots = []
+    while len(spots) < cfg.cases:
+        x, y = int(rng.integers(64, 1216)), int(rng.integers(114, 676))
+        if all((x-a)**2+(y-b)**2 > 110**2 for a,b in DISTRACTORS):
+            spots.append((x,y))
+    return spots
+
+
+async def mlx_first_click(spots):
+    """Same RGB task and first-point score. Quiet discards every output packet."""
+    import re
+    import backends
+    import session
+    from server import Quiet
+
+    backend = backends.load("mlx")
+    async with backend.client([]) as instance:
+        for x, y in spots:
+            cls, frames = backend.bind(instance, {})
+            s = cls(instance, Quiet(), frames, {"sampling": {"temperature": 0.0}, "small": [], "desktop": True})
+            try:
+                frame = session.Frame(1, 100, 1280, 736, 0, "01", (), session.now(),
+                                      view=1, raw=synthetic(x, y).tobytes())
+                s.latest = frame
+                await s.prime(frame)
+                s._say(session.now(), frame.t, REQUEST)
+                await s.turn(frame)
+                click = re.fullmatch(r"«click!([0-9]+),([0-9]+)»", s.log[-1]["text"])
+                if click:
+                    a, b = map(int, click.groups())
+                    error = float(np.hypot(x-a, y-b))
+                    report(center=[x,y], prediction=[a,b], error=round(error,2), hit=error <= 32)
+                else:
+                    report(center=[x,y], prediction=None, hit=False)
+            finally:
+                s.closed = True
+                s.prefixes.clear()
+
+
 async def main(cfg):
+    spots = targets(cfg)
+    if cfg.mlx:
+        return await mlx_first_click(spots)
     async with engine(mode="kv_surgery", high=cfg.high, low=cfg.low,
                       slices=cfg.slices, validated=cfg.verified) as instance:
-        spots = [(944, 546), (284, 342), (698, 173)][:cfg.cases]
-        if cfg.seed is not None:
-            rng = np.random.default_rng(cfg.seed)
-            spots = []
-            while len(spots) < cfg.cases:
-                x, y = int(rng.integers(64,1216)), int(rng.integers(114,676))
-                if all((x-a)**2+(y-b)**2 > 110**2 for a,b in DISTRACTORS):
-                    spots.append((x,y))
         for x, y in spots:
             await probe(instance, cfg, x, y)
 
@@ -129,6 +167,7 @@ if __name__ == "__main__":
     parser.add_argument("--cases", type=int, choices=[1, 2, 3], default=1)
     parser.add_argument("--seed", type=int, help="draw fresh positions for a held-out check")
     mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--mlx", action="store_true", help="first proposal only, same positions via local Qwen4")
     mode.add_argument("--point-tools", action="store_true")
     mode.add_argument("--marks", action="store_true")
     mode.add_argument("--gallery", action="store_true")
