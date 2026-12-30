@@ -88,6 +88,7 @@ class Source:
     thumbnail: np.ndarray
     marks: dict | None = None
     overview: np.ndarray | None = None
+    icon_target: str | None = None
 
     @classmethod
     def capture(cls, frame, intent):

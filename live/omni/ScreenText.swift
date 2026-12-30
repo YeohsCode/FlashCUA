@@ -14,6 +14,23 @@ public func findLabel(
     _ pixels: UnsafePointer<UInt8>?, _ width: Int32, _ height: Int32,
     _ label: UnsafePointer<CChar>?, _ output: UnsafeMutablePointer<Int32>?
 ) -> Int32 {
+    locate(pixels, width, height, label, output, words: false)
+}
+
+// Fast Vision returns per-word geometry. Full-line matches in the original
+// mode remain unchanged. A substring inside another word is never a hit.
+@_cdecl("live_find_word")
+public func findWord(
+    _ pixels: UnsafePointer<UInt8>?, _ width: Int32, _ height: Int32,
+    _ label: UnsafePointer<CChar>?, _ output: UnsafeMutablePointer<Int32>?
+) -> Int32 {
+    locate(pixels, width, height, label, output, words: true)
+}
+
+private func locate(
+    _ pixels: UnsafePointer<UInt8>?, _ width: Int32, _ height: Int32,
+    _ label: UnsafePointer<CChar>?, _ output: UnsafeMutablePointer<Int32>?, words: Bool
+) -> Int32 {
     guard let pixels, let label, let output, (64...8192).contains(width), (64...8192).contains(height),
           let raw = String(validatingUTF8: label) else { return -1 }
     let w = Int(width), h = Int(height)
@@ -26,19 +43,32 @@ public func findLabel(
                                   provider: provider, decode: nil, shouldInterpolate: false, intent: .defaultIntent)
         else { return -1 }
         let request = VNRecognizeTextRequest()
-        request.recognitionLevel = .accurate
+        request.recognitionLevel = words ? .fast : .accurate
         request.usesLanguageCorrection = false
-        request.recognitionLanguages = ["en-US", "zh-Hans"]
+        request.recognitionLanguages = words ? ["en-US"] : ["en-US", "zh-Hans"]
         request.minimumTextHeight = Float(4.0 / Double(h))
         do {
             try VNImageRequestHandler(cgImage: image, options: [:]).perform([request])
         } catch { return -1 }
         var found: CGRect?
         for observation in request.results ?? [] {
-            guard let best = observation.topCandidates(1).first, literal(best.string) == wanted else { continue }
+            guard let best = observation.topCandidates(1).first else { continue }
+            var box: CGRect?
+            if literal(best.string) == wanted {
+                box = observation.boundingBox
+            } else if words {
+                for word in best.string.split(whereSeparator: { $0.isWhitespace }) where word == wanted {
+                    if box != nil || found != nil { return 2 }
+                    if let region = try? best.boundingBox(for: word.startIndex..<word.endIndex),
+                       region.boundingBox.width < observation.boundingBox.width * 0.95 {
+                        box = region.boundingBox
+                    }
+                }
+            }
+            guard let hit = box else { continue }
             if found != nil { return 2 }
             guard best.confidence >= 0.5 else { return 0 }
-            found = observation.boundingBox
+            found = hit
         }
         guard let hit = found else { return 0 }
         let x = Int((hit.midX*Double(w)).rounded(.down))

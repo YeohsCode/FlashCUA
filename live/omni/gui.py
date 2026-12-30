@@ -39,11 +39,35 @@ def frame_size(value):
 
 
 def prompt(execute, voice, *, size, point_tools=False, marks=False, only_marks=False, gallery=False,
-           screen_text=False, pointer=False):
+           screen_text=False, pointer=False, zoom=False):
     w, h = frame_size(size)
+    if zoom and not pointer:
+        raise ValueError("missing pointer")
     if pointer:
-        if execute or point_tools or marks or only_marks or gallery or screen_text:
+        if (execute and not zoom) or point_tools or marks or only_marks or gallery or screen_text:
             raise ValueError("pointer is an exclusive observation tool")
+        if zoom:
+            instruction = ("调用 propose_target 单击当前屏幕中带文字的可见目标。"
+                           if execute else "只观察，不执行操作。询问位置时调用一次 propose_target 提议位置。")
+            guide = (instruction + "target 只填写目标显示的完整原文，严格区分大小写。"
+                     "不能凭空猜测文字。目标重名、不可见或无法确认时换一个可见入口。")
+            tools = [function("propose_target", "单击带文字的控件" if execute else "指出文字控件的位置",
+                              {"target": {"type": "string", "description": "画面中可见的唯一文字原文"}})]
+            if not execute:
+                return CONTEXT + guide, tools
+            tools.insert(0, function("hover_icon", "在带编号的放大图中，选择目标图标的编号，先悬停看提示，不点击。",
+                                  {"id": {"type": "integer", "description": "放大图中图标下方的编号"}}))
+            tools.insert(0, function("find_app", "在桌面上找要切换到的应用，先指定应用名并查看图标。",
+                                     {"name": {"type": "string", "description": "应用完整显示名，不是操作或文件名"}}))
+            guide += ("先看前台是不是要用的应用。如果不是，第一步调用 find_app 指定目标应用全名。"
+                      "应用还没出现前，不要调用其中的菜单，也不能输入正文。收到 icon_sheet 后，"
+                      "看放大图，必须调用 hover_icon 悬停目标图标。编号模式只接受数字。"
+                      "出现匹配的悬停提示后，用 propose_target 指定提示的完整原文来单击原图标。"
+                      "提示不符就重新选择，不能点击其他应用。")
+            _, actions = prompt(True, voice, size=size)
+            tools.extend(t for t in actions if t["function"]["name"] in ("type_text", "finish", "voice_intent"))
+            policy = POLICY.format(coordinates="通过可见文字定位，不输出坐标")
+            return CONTEXT + policy + (VOICE if voice else "") + guide, tools
         guide = ("只观察和回答，不操作桌面。用户询问位置或要求点击时，调用一次 propose_target 指出一个可见目标。"
                  "文字目标用画面上的完整原文，图形用简短的中文颜色和形状。不要给坐标。")
         return CONTEXT + guide, [function("propose_target", "指出画面里用户要找的一个目标",

@@ -17,10 +17,13 @@ from omni.protocol import jpeg
 
 COUNTS = {"train": 1536, "dev": 160, "test": 160, "ood": 160}
 EXTRA = {"spell": 1024, "spelldev": 96, "blind": 96}
+PLAIN = {"plain": 1024, "plaindev": 96}
 CHUNK = 32
 
 
 def labels_for(split, first):
+    if split in PLAIN:
+        return spelling.vocabulary({"plain":"spell", "plaindev":"spelldev"}[split], first)
     return spelling.vocabulary(split, first) if split in EXTRA else VOCAB
 
 
@@ -32,10 +35,12 @@ def extract(splits):
     start = time.monotonic()
     with Encoder() as encode:
         for split in splits:
-            for first in range(0, (COUNTS | EXTRA)[split], CHUNK):
+            for first in range(0, (COUNTS | EXTRA | PLAIN)[split], CHUNK):
                 vocab = labels_for(split, first)
                 path = WORK / f"{split}-{first:04}.npz"
                 render = spelling.scene if split in EXTRA else scene
+                if split in PLAIN:
+                    from plain import scene as render
                 images, annotations, hashes = [], [], []
                 for i in range(first, first+CHUNK):
                     rgb, labels = render(split, i)
@@ -65,6 +70,6 @@ def extract(splits):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("splits", nargs="+", choices=COUNTS | EXTRA)
+    parser.add_argument("splits", nargs="+", choices=COUNTS | EXTRA | PLAIN)
     os.umask(0o077)
     extract(parser.parse_args().splits)

@@ -1,4 +1,6 @@
-# 在 MiniCPM-o 5.5 上训练只读视觉定位头
+# MiniCPM-o 5.5 视觉定位头
+
+[多尺度定位、局部文字复核和真实桌面测试](ZOOM-RESULTS.md) 包含第三版训练、Live 控制选项和三页带图 PPT 失败记录。以下说明保留前两版的只读设置。
 
 [实验设计](PLAN.md) · [实测和局限](RESULTS.md) · [Live 接入](../../live/MINICPM-O-5.5.md)
 

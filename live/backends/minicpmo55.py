@@ -1,7 +1,8 @@
 """FlashCUA adapter for a persistent MiniCPM-o 5.5 full-duplex session."""
 import asyncio
 import json
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, nullcontext
+from pathlib import Path
 
 import numpy as np
 
@@ -19,17 +20,31 @@ async def client(argv):
         raise ValueError("Use live/omni.sh with explicit local settings.")
     config = json.loads(argv[0])
     use_pointer = bool(config.get("pointer_head"))
+    use_zoom = bool(config.get("pointer_zoom"))
+    crops = nullcontext()
+    if use_zoom and not use_pointer:
+        raise ValueError("missing pointer")
     if use_pointer:
         from omni.pointer import Pointer
-        if config["execute"] or config.get("marks") or config.get("screen_text"):
-            raise ValueError("visual pointer is observation only")
+        if ((config["execute"] and not use_zoom) or config["slices"] != 1 or any(config.get(k)
+                for k in ("marks", "gallery", "only_marks", "screen_text", "point_tools"))):
+            raise ValueError("incompatible pointer options")
         head = Pointer(config["pointer_head"])
     async with engine(pointer=use_pointer, **{k: config[k] for k in ("mode", "high", "low", "slices")}) as runtime:
         runtime.config = config
-        if use_pointer:
-            runtime.pointer_head = head
-        print(f"Local O5 started in {runtime.startup_s:.2f} s", flush=True)
-        yield runtime
+        if use_zoom:
+            from omni.crops import Crops
+            from omni.screen_text import load
+            load()
+            if config.get("zoom_text"):
+                load(True)
+            crops = Crops(Path(__file__).resolve().parents[1] / ".run/o5-pointer/vpm")
+        with crops as worker:
+            if use_pointer:
+                runtime.pointer_head = head
+                runtime.crop_encoder = worker
+            print(f"Local O5 started in {runtime.startup_s:.2f} s", flush=True)
+            yield runtime
 
 
 def bind(runtime, options, previous=None):
@@ -41,7 +56,7 @@ def bind(runtime, options, previous=None):
 
 def payload(config, size):
     system, tools = gui.prompt(config["execute"], config["voice"], size=size,
-                               pointer=bool(config.get("pointer_head")),
+                               pointer=bool(config.get("pointer_head")), zoom=config.get("pointer_zoom", False),
                                point_tools=config.get("point_tools", False),
                                marks=config.get("marks", False), only_marks=config.get("only_marks", False),
                                gallery=config.get("gallery", False), screen_text=config.get("screen_text", False))
@@ -66,6 +81,8 @@ class Session(Duplex):
                 if str(error) != "label_missing":
                     raise
         image = protocol.jpeg(rgb)
+        if options.get("pointer_zoom"):
+            await asyncio.to_thread(engine.crop_encoder, image, timeout=30)
         async with asyncio.timeout(75), engine.connect(payload(options, (448, 448))) as ws:
             await ws.send_json(protocol.append("warm", protocol.SILENCE, image))
             started = False

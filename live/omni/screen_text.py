@@ -6,12 +6,13 @@ from pathlib import Path
 import numpy as np
 
 
-@lru_cache(maxsize=1)
-def load():
+@lru_cache(maxsize=2)
+def load(word=False):
     library = Path(__file__).resolve().parents[1] / "mac/.build/libLiveScreenText.dylib"
     if not library.is_file():
         raise FileNotFoundError("Build libLiveScreenText.dylib before enabling --screen-text")
-    f = ctypes.CDLL(str(library)).live_find_label
+    dylib = ctypes.CDLL(str(library))
+    f = dylib.live_find_word if word else dylib.live_find_label
     f.argtypes = [ctypes.c_void_p, ctypes.c_int32, ctypes.c_int32, ctypes.c_char_p,
                   ctypes.POINTER(ctypes.c_int32)]
     f.restype = ctypes.c_int32
@@ -29,13 +30,14 @@ def requested(call, execute):
     return label
 
 
-def find(rgb, label):
+def find(rgb, label, *, word=False):
     if (rgb.ndim != 3 or rgb.shape[2] != 3 or rgb.dtype != np.uint8 or
             not rgb.flags.c_contiguous or not 64 <= min(rgb.shape[:2]) <= max(rgb.shape[:2]) <= 8192):
         raise ValueError("invalid_rgb")
     h, w = rgb.shape[:2]
     rect = (ctypes.c_int32 * 4)()
-    hits = load()(rgb.ctypes.data, w, h, label.encode(), rect)
+    reader = load(True) if word else load()
+    hits = reader(rgb.ctypes.data, w, h, label.encode(), rect)
     if hits != 1:
         if hits < 0:
             raise RuntimeError("screen_text_unavailable")

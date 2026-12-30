@@ -3,5 +3,5 @@ aiohttp==3.14.5
 numpy==2.3.5
 pillow==13.0.0
 av==19.1.0
-# Optional for --marks and its synthetic integration probe
+# Required by --marks and icon search in --pointer-zoom control mode
 opencv-python==5.1.0.95

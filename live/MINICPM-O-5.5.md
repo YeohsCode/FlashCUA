@@ -13,7 +13,7 @@ uv pip install --python .venv/bin/python -r tools/requirements-omni.txt
 (cd live/mac && swift build -c release && bash bundle.sh --preview)
 live/mac/.build/LivePreview.app/Contents/MacOS/LivePreview access
 live/build_omni.sh
-# 可选，仅 --screen-text 使用
+# --screen-text 和 --pointer-zoom 需要本机文字识别库
 swiftc -O -emit-library -module-name LiveScreenText live/omni/ScreenText.swift -o live/mac/.build/libLiveScreenText.dylib
 ```
 
@@ -50,7 +50,8 @@ live/mac/.build/LivePreview.app/Contents/MacOS/LivePreview app \
 - 新服务通过本地端点声明 `pixel_coordinates=true`。新版 Live 使用 `omni=2`，携带 `frame_size=[宽,高]`。旧版 Live 仍可用 `omni=1` 连接，新服务按首帧确定给模型的像素范围，仅在向旧版返回动作或位置时转换到旧范围。新版 Live 连接旧服务时也保留旧协议。
 - `--slices` 控制视觉切片参数。值 2 在本机主屏上可能产生 3 个视觉块。默认 1。`--budget` 设置每秒非语音解码上限，省略时采用官方默认。`--point-tools` 让一个位置使用单一严格的坐标字段。`--marks` 实验性地从本帧像素提取轮廓，给模型输入加可选编号。`--only-marks` 要求单击或只读提议使用编号，双击、右击等仍需坐标。`--gallery` 把同帧全部候选放大到桌面图像下方，要求单击通过编号选择，执行器只接受原桌面坐标。模型仍需选择目标。编号或附近画面变化则丢弃。预览始终显示未经加标的原始视频。
 - 同一会话中的新文字或语音起点用带 `live-cut-` 事件 ID 的 `input.standalone_event` 表达。上个发言未结束时，引擎在该秒按照 FC 协议封闭旧发言，返回 `live_interrupted`。服务保留更正和历史，拒收旧单元和收尾单元的动作及尾音。启动时强制校验 `live_interrupt` 能力。升级此补丁需要重新执行 `live/build_omni.sh`。
-- 可选 `--pointer-head live/.run/o5-pointer/spelling.npz` 让 5.5 提出简短的目标描述，本机小型定位头读取同一帧的视觉特征给出只读坐标。默认关闭。需要用本版 `live/build_omni.sh` 重新构建推理服务并[训练定位头](../tools/o5_grounding/README.md)。限单视觉块，不能同时开启桌面输入、坐标工具、编号或文字匹配。启动前会检查服务的两项能力。模型、词表缓存和本地权重不随源码分发。
+- 可选 `--pointer-head live/.run/o5-pointer/spelling.npz` 让 5.5 提出简短的目标描述，本机小型定位头读取同一帧的视觉特征给出只读坐标。默认关闭。需要用本版 `live/build_omni.sh` 重新构建推理服务并[训练定位头](../tools/o5_grounding/README.md)。限单视觉块，与坐标工具、外部编号和 `--screen-text` 互斥。单独使用时禁止桌面输入。启动前会检查服务的两项能力。模型、词表缓存和本地权重不随源码分发。
+- `--pointer-head live/.run/o5-pointer/plain.npz --pointer-zoom` 启用[多尺度实验](../tools/o5_grounding/ZOOM-RESULTS.md)。需额外构建 `vpm` 和上面的文字识别库。默认要求定位头与唯一文字标签相符。追加 `--zoom-text` 允许用局部文字二次复核确认落点。仅再加 `--allow-input` 才允许输入。图标搜索会暂时把模型看到的画面切换为编号放大图。桌面控制会移动实际鼠标。三页带图任务尚未跑通。
 - 可选 `--screen-text` 让模型直接提出完整文字标签，再由机器上的 Apple Vision 对 Live 解码得到的原始 RGB 像素做精确匹配。模型须自己选择目标和原文。识别不连接应用、文件或控件树，也不把识别出的所有屏幕文字发送给模型。重名、部分匹配、低置信度、局部内容变化或过期时拒绝。开启这一项时在内存中最多额外保留最近 4 个单元的原始图像引用，断开时清空。小字号可在客户端改用 `--size 2560x1472`，对照时记录分辨率。
 - 只接收完整且通过校验的工具调用。投递、失败、画面变化、模型自报和人工整题核验分开统计。仅有画面变化也无法证明编辑正确。默认服务日志不记录正文、音视频、工具参数或模型思考。不要在日常桌面上打开引擎原始诊断。
 - [双工基准](../tests/bench_omni.py)只用合成图形和系统合成音频，还需要 ffmpeg 和本地 Tingting 声线。[图形定位诊断](../tests/bench_omni_tools.py)使用程序生成的图形和内存反馈，不连接客户端或实际输入设备。二者都不能用于生成或验收 PPT。

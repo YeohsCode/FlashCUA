@@ -9,7 +9,7 @@ from torch import nn
 import torch.nn.functional as F
 
 from encoder import WORK, descriptions
-from extract import CHUNK, COUNTS, EXTRA, labels_for
+from extract import CHUNK, COUNTS, EXTRA, PLAIN, labels_for
 from omni.pointer import describe
 from scenes import W, H, VOCAB
 
@@ -97,7 +97,7 @@ def augment(dataset, split, args, groups):
     data, hashes = dataset
     if not args.spelling:
         return dataset
-    extra, other = examples(split, EXTRA[split], args.device, groups)
+    extra, other = examples(split, (EXTRA | PLAIN)[split], args.device, groups)
     if not hashes.isdisjoint(other):
         raise ValueError("duplicate augmentation sample")
     return tuple(torch.cat(pair) for pair in zip(data, extra)), hashes | other
@@ -134,10 +134,17 @@ def evaluate(model, z, boxes, group):
 def train(args):
     torch.manual_seed(121)
     torch.set_num_threads(4)
+    if args.plain:
+        args.spelling = True
+        if args.out is None:
+            args.out = WORK / "plain.npz"
     version = 2 if args.spelling else 1
     groups, words = query_groups(version)
     data, a = augment(examples("train", args.count, args.device, groups), "spell", args, groups)
     dev, b = augment(examples("dev", COUNTS["dev"], args.device, groups), "spelldev", args, groups)
+    if args.plain:
+        data, a = augment((data, a), "plain", args, groups)
+        dev, b = augment((dev, b), "plaindev", args, groups)
     if not a.isdisjoint(b):
         raise ValueError("development example used in training")
     if args.out is None:
@@ -186,6 +193,7 @@ if __name__ == "__main__":
     p.add_argument("--count", type=int, choices=range(CHUNK, COUNTS["train"]+1, CHUNK), default=COUNTS["train"])
     p.add_argument("--epochs", type=int, default=32)
     p.add_argument("--device", choices=["mps", "cpu"], default="mps")
+    p.add_argument("--plain", action="store_true", help="spelling plus plain text views")
     p.add_argument("--spelling", action="store_true", help="include unseen-string practice")
     p.add_argument("--out", type=Path)
     train(p.parse_args())
