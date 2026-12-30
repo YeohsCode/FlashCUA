@@ -59,7 +59,7 @@ class Engine:
         self.process, self.http, self.run, self.fc = process, http, run, fc
 
     async def ready(self):
-        async with asyncio.timeout(30):
+        async with asyncio.timeout(90):
             while self.process.returncode is None:
                 try:
                     async with self.http.get("/health", allow_redirects=False) as res:
@@ -103,7 +103,7 @@ class Engine:
 
 
 @asynccontextmanager
-async def engine(*, fc=True, mode="capacity", high=0, low=0, resident=False,
+async def engine(*, fc=True, mode="capacity", high=0, low=0,
                  context=16384, validated=False, synthetic_log=None):
     root = Path(os.environ["OMNI_MODEL"]).expanduser().resolve()
     binary = Path(os.environ["OMNI_SERVER"]).expanduser().resolve(strict=True)
@@ -112,8 +112,8 @@ async def engine(*, fc=True, mode="capacity", high=0, low=0, resident=False,
     else:
         verify(root, digest=False)
     port, key = local_port(), secrets.token_urlsafe(40)
-    expert_args = [] if resident else ["--moe-slot-bank", "256", "--moe-decode-window", "48"]
-    args = [str(binary), "-m", str(root / MODEL), *expert_args, "-ngl", "99",
+    # Stock Q4_K_M has no les.moe.layout. Keep it resident on Metal.
+    args = [str(binary), "-m", str(root / MODEL), "-ngl", "99",
             "-c", str(context), "-b", "2048", "-ub", "512", "-t", "4",
             "--seed", "123", "--host", "127.0.0.1", "--port", str(port)]
     ref = binary.parents[2] / "tools/omni/assets/default_ref_audio/default_ref_audio.wav"

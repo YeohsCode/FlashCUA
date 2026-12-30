@@ -115,7 +115,29 @@
              // with one decode, and the forced LISTEN is applied there after the
 --- a/tools/omni/omni.cpp
 +++ b/tools/omni/omni.cpp
-@@ -11670,7 +11670,7 @@
+@@ -8866,8 +8866,6 @@
+         ctx_omni->speek_cv.notify_all();
+     };
+ 
+-    const std::string dbg_dir = std::string(ctx_omni->base_output_dir) + "/llm_debug";
+-    if (!ctx_omni->duplex_unit_cb) cross_platform_mkdir_p(dbg_dir);
+     print_with_timestamp("TTS thread (O5 duplex) started\n");
+     ctx_omni->tts_state_reset_request = false;
+     reset_talker();
+@@ -9037,12 +9035,7 @@
+                               ",\"turn_start\":" + (turn_start ? "true" : "false") +
+                               ",\"end_of_turn\":" + (end_of_turn ? "true" : "false") +
+                               ",\"tokens\":" + duplex_trace_arr(tokens) + "}");
+-        }
+-        if (!ctx_omni->duplex_unit_cb && !item->text.empty()) {
+-            FILE * f = fopen((dbg_dir + "/llm_text.txt").c_str(), "a");
+-            if (f) { fprintf(f, "%s\n", item->text.c_str()); fclose(f); }
+         }
+-
+         if (bench) {
+             uint64_t h = 14695981039346656037ULL;
+             for (int id : tokens) h = (h ^ uint64_t(id)) * 1099511628211ULL;
+@@ -11670,7 +11663,7 @@
                      dir += suffix;
                  }
                  dir += "/tts_wav";
@@ -124,10 +146,11 @@
                      const int base = ctx->duplex_mode && event->round_idx < 0
                              ? ctx->wav_turn_base.load() : std::max(0, event->round_idx) * 1000;
                      auto path = dir + "/wav_" + std::to_string(base + wav_index++) + ".wav";
-@@ -14713,6 +14713,19 @@
+@@ -14712,6 +14705,19 @@
+ // ============================================================================
  // ===== END DUPLEX PIPELINE ==================================================
  // ============================================================================
- 
++
 +// Live only submits owned in-memory audio and video to the O5 duplex queues.
 +bool live_duplex_prefill(omni_context * ctx, int index, int max_slices,
 +                         std::vector<float> pcm, std::vector<uint8_t> jpeg) {
@@ -140,10 +163,35 @@
 +            std::make_shared<std::vector<float>>(std::move(pcm)),
 +            jpeg.empty() ? nullptr : std::make_shared<std::vector<uint8_t>>(std::move(jpeg)));
 +}
-+
+ 
  bool stream_prefill(struct omni_context * ctx_omni, std::string aud_fname, std::string img_fname, int index, int max_slice_nums, std::string text) {
  
-     if (ctx_omni->duplex_mode && ctx_omni->async && index > 0
+@@ -15963,24 +15969,8 @@
+         }
+     }
+ 
+-    if (!ctx_omni->duplex_unit_cb) {
+-        const std::string dbg_dir = ctx_omni->base_output_dir + "/llm_debug";
+-        cross_platform_mkdir_p(dbg_dir);
+-        if (FILE * f = fopen((dbg_dir + "/llm_text.txt").c_str(), "a")) {
+-            std::time_t t = std::time(nullptr);
+-            std::tm buf;
+-#ifdef _WIN32
+-            localtime_s(&buf, &t);
+-#else
+-            localtime_r(&t, &buf);
+-#endif
+-            fprintf(f, "===== session begin %04d-%02d-%02d %02d:%02d:%02d =====\n",
+-                    buf.tm_year + 1900, buf.tm_mon + 1, buf.tm_mday,
+-                    buf.tm_hour, buf.tm_min, buf.tm_sec);
+-            fclose(f);
+-        }
+-    }
+ 
++
+     auto * sess = new DuplexSession();
+     sess->running.store(true);
+     sess->debug_dir = debug_dir.empty() ? std::string("./") : debug_dir;
 --- a/tools/omni/omni.h
 +++ b/tools/omni/omni.h
 @@ -1054,6 +1054,10 @@

@@ -147,7 +147,7 @@ async def replay(instance, ws, pcm, cfg):
                 files = {p.suffix for p in instance.run.rglob("*") if p.is_file()}
                 written.update(files)
                 if files - {".csv"}:
-                    raise RuntimeError("unexpected file types " + str(sorted(files)))
+                    raise RuntimeError("unexpected files " + str([p.name for p in instance.run.rglob("*") if p.is_file()][:14]))
             if i % 10 == 0:
                 report(sent=i+1, done=len(replies), time_s=clock(), peak_mib=peak,
                        queue=total-len(replies), pcm_blocks=len(audio), calls=len(calls),
@@ -250,7 +250,7 @@ async def main(cfg):
     report(config=vars(cfg), initial_swap_mib=start_swap)
     # This program never consumes user input, a microphone or a desktop frame.
     async with engine(fc=cfg.fc, mode=cfg.window, high=cfg.high, low=cfg.low,
-                      resident=cfg.resident, context=cfg.context, validated=cfg.verified,
+                      context=cfg.context, validated=cfg.verified,
                       synthetic_log=sys.stderr if cfg.inspect else None) as instance:
         report(startup=instance.startup_s, pid=instance.process.pid)
         payload = wire.init(SYSTEM, [LOOKUP], fc=cfg.fc, audio=not cfg.mute,
@@ -265,7 +265,7 @@ async def main(cfg):
 if __name__ == "__main__":
     os.umask(0o077)
     parser = argparse.ArgumentParser(description=__doc__)
-    for opt in ("fc", "text", "resident", "no-video", "mute", "inspect", "verified"):
+    for opt in ("fc", "text", "no-video", "mute", "inspect", "verified"):
         parser.add_argument("--" + opt, action="store_true")
     for opt, val in (("seconds", 300), ("width", 1280), ("height", 800), ("slices", 1),
                      ("high", 0), ("low", 0), ("context", 16384)):
