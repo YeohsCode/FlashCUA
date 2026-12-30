@@ -11,13 +11,13 @@ POLICY = """
 根据完整画面定位，左上角为(0,0)，右下角为(999,999)。一次只发一个动作，然后看新画面确认结果。
 回执仅代表输入状态。没有达到预期时重新观察，换一种可见的操作方式。不要反复点击同一位置。
 输入前先确认可编辑区已取得焦点。正文和布局由任务内容决定。不得通过命令、脚本、快捷键或剪贴板操作。
-保护已有文件和未保存内容。创建新内容用新稿。不要查看无关隐私、登录、发送、购买、覆盖、删除或更改系统设置。
+不要触碰系统权限或安全提示框。保护已有文件和未保存内容。创建新内容用新稿。不要查看无关隐私、登录、发送、购买、覆盖、删除或更改系统设置。
 纯问题用 answer 状态回答，不得点击。用户叫停时立即停止。看到操作产生预期结果以后才能选择 done。任务真正完成、被要求停止或确实无法继续时调用 finish，并如实说明可见结果。
 """
 VOICE = """当收到“语音插话”事件时先听清用户。用 voice_intent 区分新指令、追问、停止和环境声音。
 只有清晰的执行指令才可以选择 task。追问只回答。不要把自己的语音或环境声当成指令。
 """
-OBSERVE = """只观察和回答。你没有桌面操作权限。用户问如何操作时，结合实际画面说明或用 propose 指出位置。坐标相对整张画面，左上角为(0,0)，右下角为(999,999)。请只提出一次，每个坐标为整数。"""
+OBSERVE = """只观察和回答。你没有桌面操作权限。用户询问位置时用对应的位置提议工具回答。坐标相对整张画面，左上角为(0,0)，右下角为(999,999)。请只提出一次，每个坐标为整数。"""
 
 
 def function(name, description, props):
@@ -35,7 +35,7 @@ POINTER = {"click": "单击", "double": "双击", "right": "右击", "move": "�
 POINT = {"point": {"type": "string", "description": "中心坐标 x,y，两个0到999之间的整数"}}
 
 
-def prompt(execute, voice, *, point_tools=False, marks=False, only_marks=False, gallery=False):
+def prompt(execute, voice, *, point_tools=False, marks=False, only_marks=False, gallery=False, screen_text=False):
     only_marks = only_marks or gallery
     marks = marks or only_marks
     pos = POINT if point_tools else XY
@@ -45,10 +45,19 @@ def prompt(execute, voice, *, point_tools=False, marks=False, only_marks=False, 
              "编号可能随画面变化。先确认当前目标再选择。") if marks else ""
     markers = [function(marker, "选择可见黄色编号对应的目标中心", {"id": {"type": "integer"}})] if marks else []
     if gallery:
-        guide = (f"每帧上半部是真实桌面，下半部按行列出画面中小目标的放大图，每个放大图正下方的黄色数字是它的编号。"
+        guide = ("每帧上半部是真实桌面，下半部按行列出画面中小目标的放大图，每个放大图正下方的黄色数字是它的编号。"
                  f"使用 {marker} 时，仔细找出对应的放大图，读出它正下方的编号。请勿选择无关目标。"
                  "其他位置参数一律相对于上半部完整桌面。")
+    labels = []
+    if screen_text:
+        literal = "click_label" if execute else "propose_label"
+        labels = [function(literal, "指定文字目标。菜单、文字按钮和标签必须用此工具，区分大小写。",
+                           {"label": {"type": "string", "description": "屏幕上的完整文字原文"}})]
+        if markers:
+            markers[0]["function"]["description"] = "仅适用于无文字图标，按黄色编号选择。禁止用于文字目标。"
+        guide += f"文字目标如菜单、按钮必须使用 {literal} 指定其显示原文。只有图标才使用位置编号。"
     if not execute:
+        markers = labels + markers
         return CONTEXT + OBSERVE + guide, markers if only_marks else markers + [function("propose", "指出可见目标的位置，不执行动作", pos)]
     tools = [function(name, label + "可见位置", pos) for name, label in POINTER.items()]
     tools += [
@@ -63,9 +72,9 @@ def prompt(execute, voice, *, point_tools=False, marks=False, only_marks=False, 
             "intent": {"type": "string", "enum": ["task", "question", "stop", "noise"]}}))
     if only_marks:
         tools = [tool for tool in tools if tool["function"]["name"] != "click"]
-        if not gallery:
+        if not gallery and not screen_text:
             guide = "画面上的黄色小标签是位置编号。要单击时请用 click_mark 选择目标旁边的编号。"
-    return CONTEXT + POLICY + (VOICE if voice else "") + guide, markers + tools
+    return CONTEXT + POLICY + (VOICE if voice else "") + guide, labels + markers + tools
 
 
 @dataclass(frozen=True)

@@ -14,6 +14,7 @@ async def serve():
     parser.add_argument("--voice", action="store_true", help="generate speech and allow the mic button")
     parser.add_argument("--slices", type=int, choices=range(1, 10), default=1)
     parser.add_argument("--budget", type=int, choices=range(1, 46), help="non-spoken tokens per second")
+    parser.add_argument("--screen-text", action="store_true", help="exact pixel label matching via local Apple Vision")
     parser.add_argument("--gallery", action="store_true", help="require single clicks from an enlarged visual gallery")
     parser.add_argument("--only-marks", action="store_true", help="use visual labels for all single clicks")
     parser.add_argument("--marks", action="store_true", help="experimental visual region labels on model input")
@@ -33,7 +34,7 @@ async def serve():
         execute=args.allow_input, voice=args.voice, slices=args.slices, dump=False,
         mode=args.window_mode, high=args.high, low=args.low, budget=args.budget,
         point_tools=args.point_tools, marks=args.marks or args.only_marks or args.gallery,
-        only_marks=args.only_marks or args.gallery, gallery=args.gallery))
+        only_marks=args.only_marks or args.gallery, gallery=args.gallery, screen_text=args.screen_text))
 
 
 if __name__ == "__main__":

@@ -83,6 +83,7 @@ __pycache__/
 !/live/omni/
 /live/omni/*
 !/live/omni/*.py
+!/live/omni/ScreenText.swift
 !/live/omni/manifest.json
 !/live/omni/*.patch
 !/live/backends/

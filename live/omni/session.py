@@ -55,7 +55,7 @@ class Duplex(FrameReceiver):
         self.counter = 0
         self.proof = None
         self.response_intent = 0.
-        self.inflight, self.units = {}, {}
+        self.inflight, self.units, self.images = {}, {}, {}
         self.calls.clear()
         self.finished.clear()
         self.repeat = Repetition()
@@ -176,7 +176,7 @@ class Duplex(FrameReceiver):
         print(f"o5 rejected={reason} unit={self.next_unit-1}", flush=True)
         self._answer(call_id, reason)
 
-    def _call(self, ev, source):
+    def _call(self, ev, source, label_result=None):
         call_id = ev.get("tool_call_id")
         if not isinstance(call_id, str) or not call_id:
             raise ValueError("missing tool ID")
@@ -192,6 +192,20 @@ class Duplex(FrameReceiver):
             return self._reject(call_id, gui.parse_failure(ev["error"]))
         call = ev.get("call")
         selected = None
+        is_label = type(call) is dict and call.get("name") in ("click_label","propose_label")
+        if is_label:
+            if not self.o.get("screen_text") or not label_result:
+                return self._reject(call_id, "label_unavailable")
+            problem, box = label_result
+            if problem:
+                return self._reject(call_id, problem)
+            from .screen_text import fixed_point
+            try:
+                xy = fixed_point(box, self.images.get(original.frame), self.images.get(source.frame),
+                                 pixels(self.latest) if self.latest else None)
+            except ValueError:
+                return self._reject(call_id, "stale_label")
+            selected = {"name": "click" if self.o["execute"] else "propose", "arguments": xy}
         if self.o.get("only_marks") and type(call) is dict and call.get("name") in ("click", "propose"):
             return self._reject(call_id, "mark_required")
         if self.o.get("marks") and type(call) is dict and call.get("name") in ("click_mark", "propose_mark"):
@@ -207,7 +221,11 @@ class Duplex(FrameReceiver):
             return self._reject(call_id, "invalid_arguments")
         if action.kind == "propose" and not self.o["execute"]:
             self.log.append(dict(proposal=1, at=now(), frame=source.frame))
-            message = action.message if not selected else f"#{call['arguments']['id']} → {action.message}"
+            message = action.message
+            if is_label:
+                message = "label → " + action.message
+            elif selected:
+                message = f"#{call['arguments']['id']} → {action.message}"
             self._send(omni_at=self.intent, proposal=message)
             return self._answer(call_id, "observation_only")
         if not self.o["execute"]:
@@ -256,12 +274,13 @@ class Duplex(FrameReceiver):
         self.delivery = Delivery(call_id, self.n, source, action, now())
         self.log.append(dict(n=self.n, frame=source.frame, t_cap=source.captured,
                              first=now(), intention=self.intent,
-                             marked=int(bool(selected)), text_action=int(action.kind == "type"),
+                             marked=int(bool(selected) and not is_label), labelled=int(is_label),
+                             text_action=int(action.kind == "type"),
                              pointer_action=int(action.kind != "type")))
         packet = wire.tokens([(self.n, source.frame, True, action.program)])
         self.link.send(wire.COMMAND, ACTION.pack(self.intent) + packet)
 
-    def _handle(self, ev):
+    def _handle(self, ev, label_result=None):
         typ, unit = ev.get("type"), ev.get("unit_index")
         if typ == "session.closed":
             raise ConnectionError("O5 session ended")
@@ -294,7 +313,7 @@ class Duplex(FrameReceiver):
         elif typ == "response.tool_call.begin":
             self.calls.setdefault(ev["tool_call_id"], source)
         elif typ == "response.tool_call.done":
-            self._call(ev, source)
+            self._call(ev, source, label_result)
         elif typ == "response.spoken.end":
             # An observation can start with speech before the actual proposal.
             # A partial transcript or a "listen" transition is not a reply.
@@ -320,11 +339,38 @@ class Duplex(FrameReceiver):
                 self.log.append(dict(unit=unit, at=now(), sequence=self.sequence,
                                      audio_ms=len(pcm)*500/protocol.OUTPUT_RATE))
 
+    async def _label_result(self, ev):
+        """Inspect only the source pixels of a complete, authorized label call."""
+        call = ev.get("call")
+        if (not self.o.get("screen_text") or ev.get("type") != "response.tool_call.done" or
+                ev.get("error") or type(call) is not dict or call.get("name") not in
+                ("click_label", "propose_label")):
+            return None
+        from .screen_text import requested, find
+        key = ev.get("tool_call_id")
+        source = self.calls.get(key)
+        if (not source or key in self.finished or self.terminal or source.intent != self.intent or
+                source.frame not in self.images or self.lost or (self.o["execute"] and
+                (not self.enabled or self.await_voice or self.delivery))):
+            return "stale_label", None
+        started = now()
+        problem, box = "", None
+        try:
+            label = requested(call, self.o["execute"])
+            box = await asyncio.to_thread(find, self.images[source.frame], label)
+        except ValueError as error:
+            problem = str(error) if str(error) in ("label_ambiguous", "label_missing") else "invalid_label"
+        self.log.append(dict(ocr_ms=now()-started, matched=int(bool(box)), frame=source.frame))
+        return problem, box
+
     async def _read(self, ws):
         async for message in ws:
             if self.closed or self.restart:
                 return
-            self._handle(message.json())
+            ev = message.json()
+            label_result = await self._label_result(ev)
+            if not self.closed and not self.restart:
+                self._handle(ev, label_result)
         if not self.closed and not self.restart:
             raise ConnectionError("O5 connection lost")
 
@@ -369,6 +415,11 @@ class Duplex(FrameReceiver):
                         break
             if self.restart or self.closed:
                 return
+            if self.o.get("screen_text"):
+                # Four recent source units. Keep no pixels on disk.
+                self.images[origin.frame] = pixels(frame)
+                if len(self.images) > 4:
+                    self.images.pop(next(iter(self.images)))
             self.inflight[name] = origin
             self.counter += 1
             await ws.send_json(protocol.append(name, pcm, image))
@@ -417,4 +468,5 @@ class Duplex(FrameReceiver):
             self.events.clear()
             self.units.clear()
             self.inflight.clear()
+            self.images.clear()
             await asyncio.to_thread(receiver.join, .5)

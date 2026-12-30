@@ -13,6 +13,8 @@ uv pip install --python .venv/bin/python -r tools/requirements-omni.txt
 (cd live/mac && swift build -c release && bash bundle.sh --preview)
 live/mac/.build/LivePreview.app/Contents/MacOS/LivePreview access
 live/build_omni.sh
+# 可选，仅 --screen-text 使用
+swiftc -O -emit-library -module-name LiveScreenText live/omni/ScreenText.swift -o live/mac/.build/libLiveScreenText.dylib
 ```
 
 - [引擎构建器](build_omni.sh)校验 OpenBMB 固定提交的 Git 树，在 `live/.run/` 下独立解包并应用[补丁](omni/live-memory.patch)。离线构建可提前设置 `OMNI_SOURCE` 指向已有该树对象的本地 Git 仓库。保留整个构建目录，默认声线文件在源码树内。把最后打印的 `export OMNI_SERVER=…` 用于服务终端。
@@ -45,6 +47,7 @@ live/mac/.build/LivePreview.app/Contents/MacOS/LivePreview app \
 - Swift 采集主屏视频，Rust QUIC 经本机回环传输增量帧。Python 持续还原画面。官方 O5 双工每秒接收一个单元，包括最新完整图像、16 kHz 单声道音频、文字和工具反馈。客户端每 100 ms 采集不代表模型每秒消费 10 张图。语音返回 24 kHz 有序 PCM，播放使用可取消的 360 ms 缓冲。
 - WebSocket 会话维持模型原生 KV。上下文 16,384，默认 `kv_surgery`，高低阈值为 10,500 和 6,100 个实际占用单元。工具参数生成期间延后裁剪。普通更正保留已提交历史，停止和新连接隔离任务。声线缓存独立于任务 KV。
 - `--slices` 控制视觉切片参数。值 2 在本机主屏上可能产生 3 个视觉块。默认 1。`--budget` 设置每秒非语音解码上限，省略时采用官方默认。`--point-tools` 让一个位置使用单一严格的坐标字段。`--marks` 实验性地从本帧像素提取轮廓，给模型输入加可选编号。`--only-marks` 要求单击或只读提议使用编号，双击、右击等仍需坐标。`--gallery` 把同帧全部候选放大到桌面图像下方，要求单击通过编号选择，执行器只接受原桌面坐标。模型仍需选择目标。编号或附近画面变化则丢弃。预览始终显示未经加标的原始视频。
+- 可选 `--screen-text` 让模型直接提出完整文字标签，再由机器上的 Apple Vision 对 Live 解码得到的原始 RGB 像素做精确匹配。模型须自己选择目标和原文。识别不连接应用、文件或控件树，也不把识别出的所有屏幕文字发送给模型。重名、部分匹配、低置信度、局部内容变化或过期时拒绝。开启这一项时在内存中最多额外保留最近 4 个单元的原始图像引用，断开时清空。小字号可在客户端改用 `--size 2560x1472`，对照时记录分辨率。
 - 只接收完整且通过校验的工具调用。投递、失败、画面变化、模型自报和人工整题核验分开统计。仅有画面变化也无法证明编辑正确。默认服务日志不记录正文、音视频、工具参数或模型思考。不要在日常桌面上打开引擎原始诊断。
 - [双工基准](../tests/bench_omni.py)只用合成图形和系统合成音频，还需要 ffmpeg 和本地 Tingting 声线。[图形定位诊断](../tests/bench_omni_tools.py)使用程序生成的图形和内存反馈，不连接客户端或实际输入设备。二者都不能用于生成或验收 PPT。
 

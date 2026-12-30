@@ -34,7 +34,7 @@ def bind(runtime, options, previous=None):
 def payload(config):
     system, tools = gui.prompt(config["execute"], config["voice"], point_tools=config.get("point_tools", False),
                                marks=config.get("marks", False), only_marks=config.get("only_marks", False),
-                               gallery=config.get("gallery", False))
+                               gallery=config.get("gallery", False), screen_text=config.get("screen_text", False))
     return protocol.init(system, tools, audio=config["voice"], slices=config["slices"], budget=config.get("budget"))
 
 
@@ -48,6 +48,13 @@ class Session(Duplex):
             from omni.marks import gallery, label
             render = gallery if options.get("gallery") else label
             rgb, _ = render(rgb)
+        if options.get("screen_text"):
+            from omni.screen_text import find
+            try:
+                await asyncio.to_thread(find, rgb, "warm")
+            except ValueError as error:
+                if str(error) != "label_missing":
+                    raise
         image = protocol.jpeg(rgb)
         async with asyncio.timeout(75), engine.connect(payload(options)) as ws:
             await ws.send_json(protocol.append("warm", protocol.SILENCE, image))

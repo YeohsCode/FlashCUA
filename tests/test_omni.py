@@ -272,6 +272,59 @@ class DuplexSafety(unittest.IsolatedAsyncioTestCase):
         self.finish(2, "fresh")
         self.assertTrue(self.s.terminal)
 
+    async def test_label_selection_bound_to_source_and_correction(self):
+        from omni import screen_text
+        s = self.s
+        s.o.update(screen_text=True, only_marks=True)
+        s.images[0] = np.zeros((32,64,3), dtype=np.uint8)
+        self.tool("begin")
+        ev = dict(type="response.tool_call.done", unit_index=0, tool_call_id="a",
+                  call=dict(name="click_label", arguments=dict(label="Visible")))
+        with patch.object(screen_text, "find", return_value=(30, 14, 12, 6)):
+            match = await s._label_result(ev)
+        self.assertEqual(match, ("", (30, 14, 12, 6)))
+        self.s._say(now(), 20., "correct")
+        s._handle(ev, match)
+        self.assertFalse(self.link.rows)
+        self.assertEqual(s.events[-1]["content"]["status"], "cancelled")
+        self.start(1, 20.)
+        self.tool("begin", 1, "b")
+        ev.update(unit_index=1, tool_call_id="b")
+        current = np.zeros((32,64,3), np.uint8)
+        current[13:16,28:31] = 255
+        self.s.latest.raw = current.tobytes()
+        s._handle(ev, match)
+        self.assertFalse(self.link.rows)
+        self.assertEqual(s.events[-1]["content"]["status"], "stale_label")
+        self.tool("begin", 1, "c")
+        ev.update(tool_call_id="c")
+        self.s.latest.raw = bytes(current.size)
+        s._handle(ev, match)
+        self.assertEqual(self.link.rows[0][0], wire.COMMAND)
+        self.assertNotIn("Visible", json.dumps(server.timings(s.log)))
+        self.assertNotIn("Visible", str(self.link.rows))
+        for label in ["", "data\x00text", "a"*97, "a\nb", 111, None]:
+            with self.assertRaises(ValueError):
+                screen_text.requested(dict(name="click_label", arguments=dict(label=label)), True)
+
+    @unittest.skipUnless(sys.platform == "darwin" and (ROOT/"live/mac/.build/libLiveScreenText.dylib").exists(),
+                         "optional local Vision library")
+    async def test_vision_match_is_unique_and_literal(self):
+        from omni import screen_text
+        from PIL import ImageFont, ImageDraw
+        image = Image.new("RGB", (1280,736), "#eeeeee")
+        draw = ImageDraw.Draw(image)
+        font = ImageFont.truetype("/System/Library/Fonts/Helvetica.ttc", 18)
+        for i, label in enumerate(["Alpha", "Demo", "Example", "Example", "Printed text"]):
+            draw.text((30+i*120,20+42*i), label, font=font, fill="black")
+        rgb = np.asarray(image)
+        x,y,w,h = screen_text.find(rgb, "Alpha")
+        self.assertTrue(30 <= x < 76 and 20 <= y < 44)
+        with self.assertRaisesRegex(ValueError, "label_ambiguous"):
+            screen_text.find(rgb, "Example")
+        with self.assertRaisesRegex(ValueError, "label_missing"):
+            screen_text.find(rgb, "Printed")
+
     async def test_reply_end_requires_a_current_observation_and_complete_turn(self):
         self.s.o.update(execute=False, voice=False)
         def end(reason="turn_eos"):
