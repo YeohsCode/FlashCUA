@@ -1,0 +1,60 @@
+"""FlashCUA adapter for a persistent MiniCPM-o 5.5 full-duplex session."""
+import asyncio
+import json
+from contextlib import asynccontextmanager
+
+import numpy as np
+
+from backends.rgb import RGBFrames
+from omni import gui, protocol
+from omni.engine import engine
+from omni.session import Duplex
+
+retry_warmup = False
+
+
+@asynccontextmanager
+async def client(argv):
+    if len(argv) != 1:
+        raise ValueError("Use live/omni.sh with explicit local settings.")
+    config = json.loads(argv[0])
+    async with engine(**{k: config[k] for k in ("mode", "high", "low", "slices")}) as runtime:
+        runtime.config = config
+        print(f"Local O5 started in {runtime.startup_s:.2f} s", flush=True)
+        yield runtime
+
+
+def bind(runtime, options, previous=None):
+    # The launcher fixes capabilities at startup. A reconnect cannot elevate them.
+    if options != runtime.config or options.get("dump") is not False:
+        raise ValueError("O5 session configuration changed")
+    return Session, RGBFrames(runtime)
+
+
+def payload(config):
+    system, tools = gui.prompt(config["execute"], config["voice"])
+    return protocol.init(system, tools, audio=config["voice"], slices=config["slices"])
+
+
+class Session(Duplex):
+    @classmethod
+    async def warm(cls, engine, frames, sizes, options, quiet):
+        # Verify one real audio/video decode and FC handshake before publishing
+        # a client endpoint. Nothing from this disposable KV survives the socket.
+        image = protocol.jpeg(np.zeros((448, 448, 3), np.uint8))
+        async with asyncio.timeout(75), engine.connect(payload(options)) as ws:
+            await ws.send_json(protocol.append("warm", protocol.SILENCE, image))
+            started = False
+            while True:
+                event = await ws.receive_json()
+                if event["type"] == "response.unit.started":
+                    started = event["input_id"] == "warm" and event["unit_index"] == 0
+                if event["type"] == "response.unit.committed" and started:
+                    break
+                if event["type"] == "session.closed":
+                    raise RuntimeError("O5 warm-up failed")
+        print("O5 full duplex, local media and tool protocol ready", flush=True)
+
+    async def stream(self):
+        async with self.engine.connect(payload(self.o)) as ws:
+            await self.exchange(ws)

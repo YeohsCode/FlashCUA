@@ -1,0 +1,35 @@
+"""Run local O5 on Metal. Desktop execution and speaker output are separately opt-in."""
+import argparse
+import asyncio
+import os
+from contextlib import suppress
+
+from local_server import serve_local
+
+
+async def serve():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("command", choices=["serve"], default="serve", nargs="?")
+    parser.add_argument("--allow-input", action="store_true", help="enable pointer and literal text tools")
+    parser.add_argument("--voice", action="store_true", help="generate speech and allow the mic button")
+    parser.add_argument("--slices", type=int, choices=range(1, 10), default=1)
+    parser.add_argument("--window-mode", choices=["capacity", "kv_surgery"], default="kv_surgery")
+    parser.add_argument("--high", type=int, default=0)
+    parser.add_argument("--low", type=int, default=0)
+    args = parser.parse_args()
+    if args.window_mode == "kv_surgery" and (args.high, args.low) == (0, 0):
+        args.high, args.low = 10500, 6100
+    if args.window_mode == "kv_surgery" and not 0 < args.low < args.high <= 14336:
+        parser.error("KV thresholds must leave space for the next media unit.")
+    for key in ("OMNI_MODEL", "OMNI_SERVER"):
+        if not os.environ.get(key):
+            parser.error(f"Set {key} to the local path first.")
+    await serve_local(parser, "minicpmo55", omni=dict(
+        execute=args.allow_input, voice=args.voice, slices=args.slices, dump=False,
+        mode=args.window_mode, high=args.high, low=args.low))
+
+
+if __name__ == "__main__":
+    os.umask(0o077)
+    with suppress(KeyboardInterrupt, asyncio.CancelledError):
+        asyncio.run(serve())

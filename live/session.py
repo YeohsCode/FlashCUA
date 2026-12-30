@@ -180,7 +180,71 @@ class Context:
         return ids, at, seen
 
 
-class Session:
+class FrameReceiver:
+    """Shared Live media ingress. Reconstruct every frame even at lower inference rates."""
+
+    # ---- what arrives (its own thread; everything that touches the engine is handed to the loop)
+    def _receive(self):
+        try:
+            while not self.closed:
+                m = self.link.recv(200)
+                if m is None: continue
+                t = now(); kind, b = m
+                if kind == wire.FRAME: self._pixels(t, b)
+                elif kind == wire.SAY: self.loop.call_soon_threadsafe(self._say, t, *wire.parse_say(b))
+                elif kind == wire.CTRL: self.loop.call_soon_threadsafe(self._ctrl, t, b)
+                elif kind == wire.AUDIO:
+                    self.early.append((t, b)); h = self.o.get("audio")               # (kept until the speech process is attached)
+                    if h:
+                        for x in self.early: h(*x)
+                        self.early.clear()
+                    elif len(self.early) > 1000: self.early.pop(0)
+        except ConnectionError: pass
+        except Exception:
+            import traceback; traceback.print_exc()
+        self.closed = True
+        try: self.loop.call_soon_threadsafe(self.wake.set)
+        except RuntimeError: pass
+
+    def _pixels(self, t, b):
+        n, t_cap, base, w, h, acted, px, py, body = wire.parse_frame(b)
+        key = f"{self.name}-{n}"
+        raw = self._decode(t, n, base, w, h, body, key)
+        if raw is None: return
+        f = Frame(n, t_cap, w, h, acted, key, self.frames.item(w, h, raw), t, self.view, None if px == wire.OFF else (px, py), raw=raw if self.frames.raw else None); self.loop.call_soon_threadsafe(self._frame, f, raw)
+
+    def _decode(self, t, n, base, w, h, body, key):
+        header = bytes(body[:4])
+        whole = header == b"KEY1" or (header == b"H265" and len(body) > 4 and body[4] and base == wire.NONE)
+        if self.lost and not whole: return                                          # a fresh picture is on its way; nothing is done on a doubtful one
+        try:
+            if header == b"H265":
+                if len(body) < 5:
+                    raise wire.OutOfStep(f"frame {n}: incomplete video header")
+                if self.film is None or body[4]: self.film = wire.Film()
+                raw = self.frames.buffer(w * h * 3); self.film.apply(body, self.pix if not whole and self.pix is not None and len(self.pix) == w * h * 3 else None, w, h, raw)
+            elif whole:
+                pixels = zlib.decompress(body[4:])
+                if len(pixels) != w * h * 3:
+                    raise wire.OutOfStep(f"frame {n}: wrong size for {w}x{h} RGB")
+                raw = self.frames.buffer(len(pixels))
+                raw[:] = pixels
+            elif not body:
+                if self.pix is None or len(self.pix) != w * h * 3:
+                    raise wire.OutOfStep(f"frame {n}: no matching base")
+                raw = self.pix
+            else: raw = self.frames.delta(f"{self.name}-{base}", w, h, bytes(body))
+            if base not in (wire.NONE, self.have): raise wire.OutOfStep(f"frame {n} builds on {base}, here is {self.have}")
+        except (wire.OutOfStep, ValueError, zlib.error) as e:
+            print(f"picture {n}: {e}; asking for a fresh one", flush=True); self.lost = True; self.film = None; self.resyncs += 1; self.link.send(wire.LOG, wire.ctrl(resync=n, why=str(e))); return
+        self.lost, self.have = False, n
+        self.frames.store(key, w, h, raw); self.pix = raw
+        self.view += len(body) > 0
+        if len(body) > 20000: self.link.send(wire.LOG, wire.ctrl(seen=[n, t, now()]))
+        return raw
+
+
+class Session(FrameReceiver):
     optional_audio = False
     timestamp_logs = False
     context_type = Context
@@ -256,66 +320,6 @@ class Session:
         self.never = {t[0]: -100.0} if len(t) == 1 and o.get("ban", True) else None
         self.units = models.configure(self.ctx, model, o)
         self.link.send(wire.LOG, wire.ctrl(units=self.units))
-
-    # ---- what arrives (its own thread; everything that touches the engine is handed to the loop)
-    def _receive(self):
-        try:
-            while not self.closed:
-                m = self.link.recv(200)
-                if m is None: continue
-                t = now(); kind, b = m
-                if kind == wire.FRAME: self._pixels(t, b)
-                elif kind == wire.SAY: self.loop.call_soon_threadsafe(self._say, t, *wire.parse_say(b))
-                elif kind == wire.CTRL: self.loop.call_soon_threadsafe(self._ctrl, t, b)
-                elif kind == wire.AUDIO:
-                    self.early.append((t, b)); h = self.o.get("audio")               # (kept until the speech process is attached)
-                    if h:
-                        for x in self.early: h(*x)
-                        self.early.clear()
-                    elif len(self.early) > 1000: self.early.pop(0)
-        except ConnectionError: pass
-        except Exception:
-            import traceback; traceback.print_exc()
-        self.closed = True
-        try: self.loop.call_soon_threadsafe(self.wake.set)
-        except RuntimeError: pass
-
-    def _pixels(self, t, b):
-        n, t_cap, base, w, h, acted, px, py, body = wire.parse_frame(b)
-        key = f"{self.name}-{n}"
-        raw = self._decode(t, n, base, w, h, body, key)
-        if raw is None: return
-        f = Frame(n, t_cap, w, h, acted, key, self.frames.item(w, h, raw), t, self.view, None if px == wire.OFF else (px, py), raw=raw if self.frames.raw else None); self.loop.call_soon_threadsafe(self._frame, f, raw)
-
-    def _decode(self, t, n, base, w, h, body, key):
-        header = bytes(body[:4])
-        whole = header == b"KEY1" or (header == b"H265" and len(body) > 4 and body[4] and base == wire.NONE)
-        if self.lost and not whole: return                                          # a fresh picture is on its way; nothing is done on a doubtful one
-        try:
-            if header == b"H265":
-                if len(body) < 5:
-                    raise wire.OutOfStep(f"frame {n}: incomplete video header")
-                if self.film is None or body[4]: self.film = wire.Film()
-                raw = self.frames.buffer(w * h * 3); self.film.apply(body, self.pix if not whole and self.pix is not None and len(self.pix) == w * h * 3 else None, w, h, raw)
-            elif whole:
-                pixels = zlib.decompress(body[4:])
-                if len(pixels) != w * h * 3:
-                    raise wire.OutOfStep(f"frame {n}: wrong size for {w}x{h} RGB")
-                raw = self.frames.buffer(len(pixels))
-                raw[:] = pixels
-            elif not body:
-                if self.pix is None or len(self.pix) != w * h * 3:
-                    raise wire.OutOfStep(f"frame {n}: no matching base")
-                raw = self.pix
-            else: raw = self.frames.delta(f"{self.name}-{base}", w, h, bytes(body))
-            if base not in (wire.NONE, self.have): raise wire.OutOfStep(f"frame {n} builds on {base}, here is {self.have}")
-        except (wire.OutOfStep, ValueError, zlib.error) as e:
-            print(f"picture {n}: {e}; asking for a fresh one", flush=True); self.lost = True; self.film = None; self.resyncs += 1; self.link.send(wire.LOG, wire.ctrl(resync=n, why=str(e))); return
-        self.lost, self.have = False, n
-        self.frames.store(key, w, h, raw); self.pix = raw
-        self.view += len(body) > 0
-        if len(body) > 20000: self.link.send(wire.LOG, wire.ctrl(seen=[n, t, now()]))
-        return raw
 
     def _frame(self, f, raw):
         # V on every frame. One GPU queue still: while P or A runs it waits for their end, where it costs the action nothing and the next P starts at the same moment.

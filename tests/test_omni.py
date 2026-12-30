@@ -6,6 +6,7 @@ import os
 import sys
 import tempfile
 import unittest
+from types import SimpleNamespace
 from pathlib import Path
 from unittest.mock import patch
 
@@ -14,7 +15,14 @@ from PIL import Image
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "live"))
-from omni import engine, protocol
+import backends
+import local_server
+import server
+import wire
+from omni import engine, gui, protocol
+from omni.session import Duplex
+from omni.timeline import ACTION, BLOCK, PLAY, PACKET, Source, AudioWindow
+from session import now
 
 
 class Protocol(unittest.TestCase):
@@ -76,3 +84,181 @@ class Protocol(unittest.TestCase):
                 engine.settings(*bad)
         with tempfile.TemporaryDirectory() as tmp, self.assertRaises(ValueError):
             engine.verify(Path(tmp))
+
+
+class ClientPolicy(unittest.TestCase):
+    def test_launch_is_explicit(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            run = root / "session"
+            run.mkdir()
+            with local_server.endpoint(run, 9000, "secret", omni={"execute": False, "voice": True}) as open_:
+                path = root / "endpoint.json"
+                self.assertFalse(path.exists())
+                open_()
+                caps = json.loads(path.read_text())
+                self.assertEqual(caps["asr"], "omni-v1")
+                self.assertFalse(caps["execute"])
+                self.assertTrue(caps["voice"])
+            self.assertFalse(path.exists())
+            backend = backends.load("minicpmo55")
+            settings = dict(dump=False, voice=True, execute=False)
+            runtime = SimpleNamespace(config=settings)
+            self.assertIs(backend.bind(runtime, settings)[0], backend.Session)
+            for key in ("dump", "execute"):
+                with self.assertRaises(ValueError):
+                    backend.bind(runtime, settings | {key: True})
+
+    def test_types_and_limits(self):
+        def parse(name, **kw):
+            return gui.parse(dict(name=name, arguments=kw)).program.decode()
+        self.assertEqual(parse("click", x=0, y=999), "«click!0,999»")
+        self.assertEqual(parse("scroll", x=12, y=34, amount=-2), "«scroll!-2,12,34»")
+        self.assertEqual(parse("drag", x=0, y=0, x2=1, y2=1), "«drag!0,0,1,1»")
+        for name, args in (("key", {"text": "command+n"}), ("press", {}),
+                           ("click", dict(x=True, y=0)), ("click", dict(x=1000, y=0)),
+                           ("click", dict(x=1, y=4, modifiers="cmd")), ("click", dict(x=1)),
+                           ("double", dict(x=1.5, y=0)), ("move", dict(x=-1, y=4)),
+                           ("scroll", dict(x=1, y=3, amount=0)), ("type_text", dict(text="\t")),
+                           ("type_text", dict(text="a\x03b")), ("type_text", dict(text="a"*8193))):
+            with self.subTest(name=name), self.assertRaises(ValueError):
+                parse(name, **args)
+        text = '正文»«key!"q" > \n \\'
+        self.assertEqual(parse("type_text", text=text), "«type!" + json.dumps(text, ensure_ascii=False) + "»")
+
+    def test_pcm_window(self):
+        audio = AudioWindow()
+        packet = lambda n, t: PACKET.pack(n, t) + b"\x12\x34" * 8000
+        audio.push(packet(0, 500))
+        self.assertFalse(audio.packets)
+        audio.listen(True, 750)
+        audio.push(packet(0, 500))
+        audio.push(packet(2, 1000))
+        audio.push(packet(2, 1000))
+        audio.push(packet(3, 1501))
+        self.assertEqual(audio.take(1500), bytes(8000) + b"\x12\x34" * 12000)
+        audio.push(packet(6, 2000))
+        self.assertEqual(audio.gaps, 2)
+        self.assertEqual(audio.dropped, 2)
+        self.assertEqual(len(audio.take(1700)), 32000)
+        audio.listen(False, 1800)
+        self.assertFalse(audio.packets)
+        self.assertEqual(audio.take(2000), protocol.SILENCE)
+
+
+class FakeLink:
+    def __init__(self):
+        self.rows = []
+
+    def send(self, kind, data):
+        self.rows.append((kind, data))
+
+
+class DuplexSafety(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self):
+        self.link = FakeLink()
+        self.s = Duplex(None, self.link, None, {"voice": True, "execute": True})
+        self.s._say(now(), 10., "任务")
+        self.frame(0, 100.)
+        self.s._reset_stream()
+        self.s.next_unit = self.s.committed = 0
+        self.s.accepted = 0.
+        self.start(0, 10.)
+
+    def frame(self, n, t, acted=0, value=0):
+        self.s.latest = SimpleNamespace(n=n, at=now(), t=t, acted=acted,
+                                          w=64, h=32, raw=bytes([value])*6144)
+
+    def start(self, unit, intent):
+        self.s.inflight[str(unit)] = Source.capture(self.s.latest, intent)
+        self.s._handle(dict(type="response.unit.started", unit_index=unit, input_id=str(unit),
+                            standalone_events=[{"event_id": f"live-{intent:.6f}"}]))
+
+    def tool(self, part, unit=0, ident="a", name="click", args=None):
+        self.s._handle(dict(type="response.tool_call." + part, tool_call_id=ident, unit_index=unit,
+                            call=dict(name=name, arguments=args or {"x": 10, "y": 5})))
+
+    def ctrl(self, **fields):
+        self.s._ctrl(now(), wire.ctrl(**fields))
+
+    async def test_result_needs_matching_receipt_and_new_frame(self):
+        self.tool("begin")
+        self.tool("delta")
+        self.assertEqual(self.link.rows, [])
+        self.tool("done")
+        self.tool("done")
+        self.assertEqual(len(self.link.rows), 1)
+        kind, data = self.link.rows[0]
+        self.assertEqual(kind, wire.COMMAND)
+        self.assertEqual(ACTION.unpack_from(data)[0], 10.)
+        self.assertEqual(data[ACTION.size:], wire.tokens([(1, 0, True, "«click!10,5»".encode())]))
+        self.ctrl(did=2, done=123)
+        self.assertIsNone(self.s.delivery.done)
+        self.ctrl(did=1, done=123)
+        self.frame(1, 122, acted=1)
+        self.s._check_delivery()
+        self.assertIsNotNone(self.s.delivery)
+        self.frame(2, 124, acted=1, value=255)
+        self.s._check_delivery()
+        self.assertIsNone(self.s.delivery)
+        self.assertEqual(self.s.events[-1], protocol.result("a", dict(status="delivered",
+                          screen_changed=True, needs_visual_check=True)))
+        self.assertNotIn("任务", json.dumps(server.timings(self.s.log), ensure_ascii=False))
+
+    async def test_late_arguments_after_text_correction(self):
+        self.tool("begin")
+        self.s._say(now(), 50, "修改")
+        self.start(1, 50)
+        self.tool("done", unit=1)
+        self.assertFalse(self.link.rows)
+        self.assertEqual(self.s.events[-1]["content"]["status"], "cancelled")
+        self.tool("begin", unit=1, ident="b")
+        self.tool("done", unit=1, ident="b")
+        self.assertEqual(len(self.link.rows), 1)
+        self.ctrl(did=1, done=100, error="refused")
+        self.assertIsNone(self.s.delivery)
+        self.assertEqual(self.s.events[-1]["content"]["status"], "rejected")
+
+    async def test_stop_and_late_output(self):
+        self.tool("begin")
+        self.ctrl(stop=True, stop_at=150.)
+        self.tool("done")
+        self.s._say(now(), 149., "late")
+        self.assertTrue(self.s.terminal)
+        self.s._handle(dict(type="response.spoken.delta", unit_index=0, audio="malformed"))
+        self.assertFalse(self.link.rows)
+
+    async def test_stale_after_scene_change(self):
+        self.tool("begin")
+        self.frame(1, 101., value=100)
+        self.tool("done")
+        self.assertFalse(self.link.rows)
+        self.assertEqual(self.s.events[-1]["content"]["status"], "screen_changed_recheck")
+
+    async def test_voice_activity_blocks_inputs(self):
+        self.tool("begin")
+        self.ctrl(mic=True, mic_at=100.)
+        self.ctrl(voice_begin=101.)
+        self.tool("done")
+        self.start(1, 101.)
+        self.tool("begin", unit=1, ident="b")
+        self.tool("done", unit=1, ident="b")
+        self.assertFalse(self.link.rows)
+        self.assertEqual(self.s.events[-1]["content"]["status"], "voice_intent_required")
+        for part in ("begin", "done"):
+            self.tool(part, 1, "c", "voice_intent", dict(intent="question"))
+        self.assertFalse(self.s.enabled)
+        self.assertFalse(self.s.await_voice)
+        self.assertNotIn(wire.COMMAND, [k for k, d in self.link.rows])
+
+    async def test_playback_order_and_size(self):
+        samples = np.zeros(1200, dtype="<f4")
+        self.s._handle(dict(type="response.spoken.delta", unit_index=0, audio=protocol.encode(samples)))
+        self.assertEqual(len(self.link.rows), 3)
+        for n, (kind, packet) in enumerate(self.link.rows):
+            self.assertEqual(kind, wire.SPEECH)
+            self.assertEqual(PLAY.unpack_from(packet), (10., n))
+            self.assertLessEqual(len(packet), PLAY.size + BLOCK)
+        self.s._say(now(), 200, "other")
+        self.s._handle(dict(type="response.spoken.delta", unit_index=0, audio=protocol.encode(samples)))
+        self.assertEqual(len(self.link.rows), 3)

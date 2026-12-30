@@ -35,7 +35,10 @@ def timings(log):
     # action text, and model reasoning. Keep only measurements on the local Mac.
     keys = set("n frame t_cap got start p first end v tokens prompt cached cut est "
                "redo rtt clock offset utc_base_ms did done at ms prepared shrunk submitted stopped "
-               "key_action pointer_action text_action token_limit".split())
+               "key_action pointer_action text_action token_limit "
+               "unit intention captured lag_ms delivery_ms pending_ms queue_ms kv cells "
+               "chunks interrupted rejected executed duplicate voice sequence changed "
+               "capture_count age_ms audio_ms confirm_ms gaps dropped slices step".split())
     out = []
     for row in log:
         item = {k: v for k, v in row.items() if k in keys and type(v) in (int, float)}
@@ -107,18 +110,19 @@ async def hear(run, s):
 
 
 async def main(run, argv, *, backend=None, wait_for_go=True, on_ready=None):
-    mlx = (os.environ.get("LIVE_ENGINE") == "mlx" if backend is None
-           else getattr(backend, "__name__", "") == "backends.mlx")
-    if mlx:
+    name = (os.environ.get("LIVE_ENGINE", "vllm") if backend is None
+            else getattr(backend, "__name__", "").removeprefix("backends."))
+    local = name in ("mlx", "minicpmo55")
+    if local:
         os.environ.update(LIVE_LOOPBACK="1", LIVE_BIND="127.0.0.1", HF_HUB_OFFLINE="1",
                           TRANSFORMERS_OFFLINE="1")
         if not os.environ.get("LIVE_KEY"):
-            sys.exit("MLX requires a private session key. Use live/mlx.sh serve.")
+            sys.exit("Local Live requires a private session key. Use the local launcher.")
     if backend is None:
         backend = backends.load(os.environ.get("LIVE_ENGINE", "vllm"))
     net = wire.Net(os.environ["LIVENET"])
-    if mlx and not (hasattr(net.l, "ln_loopback") and net.l.ln_loopback() == 1):
-        sys.exit("Rebuild live/net with loopback support before serving MLX.")
+    if local and not (hasattr(net.l, "ln_loopback") and net.l.ln_loopback() == 1):
+        sys.exit("Rebuild live/net with loopback support before serving a local engine.")
     listener = net.listen(int(os.environ.get("LIVE_PORT", "9000")))
     links = queue.Queue()
     serving = False
@@ -142,10 +146,10 @@ async def main(run, argv, *, backend=None, wait_for_go=True, on_ready=None):
         await asyncio.sleep(0.1)
     t0 = time.time()
     async with backend.client(argv) as engine:
-        sizes = [tuple(x) for x in options(run, mlx=mlx).get("sizes", [[1920, 1088]])]
+        sizes = [tuple(x) for x in options(run, mlx=name == "mlx").get("sizes", [[1920, 1088]])]
         while True:
             try:
-                opts = options(run, mlx=mlx)
+                opts = options(run, mlx=name == "mlx")
                 cls, frames = backend.bind(engine, opts)
                 await cls.warm(engine, frames, sizes, opts, Quiet())
                 break
@@ -168,7 +172,7 @@ async def main(run, argv, *, backend=None, wait_for_go=True, on_ready=None):
             import subprocess
 
             me, sock = Path(__file__).parent / "ears.py", run / "ears.sock"
-            if mlx or not os.environ.get("ASR_DIR") or (
+            if local or not os.environ.get("ASR_DIR") or (
                 ears_p and ears_p.poll() is None and ears_p.m == me.stat().st_mtime
             ):
                 return
@@ -198,14 +202,14 @@ async def main(run, argv, *, backend=None, wait_for_go=True, on_ready=None):
                 continue
             k += 1
             reload_code(backend)
-            o = options(run, mlx=mlx)
+            o = options(run, mlx=name == "mlx")
             # A client's runtime options must not turn on content logging.
-            metrics_only = mlx and o.get("dump") is not True
-            print(f"session {k}: round trip {link.rtt():.1f} ms, options {o}", flush=True)
+            metrics_only = local and (name != "mlx" or o.get("dump") is not True)
+            print(f"session {k}: round trip {link.rtt():.1f} ms" + ("" if local else f", options {o}"), flush=True)
             cls, frames = backend.bind(engine, o, frames)
             s = cls(engine, link, frames, o)
             try:
-                ears = None if mlx else await hear(run, s)
+                ears = None if local else await hear(run, s)
             except OSError:
                 if not s.optional_audio:
                     raise

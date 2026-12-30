@@ -9,6 +9,8 @@ import zlib
 # up
 FRAME, AUDIO, SAY, CTRL = 1, 130, 131, 132
 # down
+COMMAND = 135  # O5 intent timestamp + exactly one final, numbered tool action
+SPEECH = 134  # ordered PCM. Never use the latest-only TOKENS stream for playback.
 LOG, TOKENS = 133, 193           # TOKENS: the newest message replaces the older ones, so each carries the last actions' whole text
 
 _frame = struct.Struct("<IdIHHIHH")   # number, capture time (ms, the Mac's clock), base frame (NONE: a whole one), width, height, last action that was carried out, the pointer in RIL's 0..999 (OFF: not on this screen)
