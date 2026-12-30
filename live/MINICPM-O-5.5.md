@@ -46,6 +46,8 @@ live/mac/.build/LivePreview.app/Contents/MacOS/LivePreview app \
 
 - Swift 采集主屏视频，Rust QUIC 经本机回环传输增量帧。Python 持续还原画面。官方 O5 双工每秒接收一个单元，包括最新完整图像、16 kHz 单声道音频、文字和工具反馈。客户端每 100 ms 采集不代表模型每秒消费 10 张图。语音返回 24 kHz 有序 PCM，播放使用可取消的 360 ms 缓冲。
 - WebSocket 会话维持模型原生 KV。上下文 16,384，默认 `kv_surgery`，高低阈值为 10,500 和 6,100 个实际占用单元。工具参数生成期间延后裁剪。普通更正保留已提交历史，停止和新连接隔离任务。声线缓存独立于任务 KV。
+- 5.5 使用视频源帧的整数像素，原点在左上角。1280×736 帧的右下角为 (1279,735)，2560×1472 帧的右下角为 (2559,1471)。只读提议、鼠标、拖动两端、滚动位置、编号和文字定位共用这套范围。图集的附加区域不能作为桌面坐标。会话中的实际视频尺寸与握手不符会停止操作。
+- 新服务通过本地端点声明 `pixel_coordinates=true`。新版 Live 使用 `omni=2`，携带 `frame_size=[宽,高]`。旧版 Live 仍可用 `omni=1` 连接，新服务按首帧确定给模型的像素范围，仅在向旧版返回动作或位置时转换到旧范围。新版 Live 连接旧服务时也保留旧协议。
 - `--slices` 控制视觉切片参数。值 2 在本机主屏上可能产生 3 个视觉块。默认 1。`--budget` 设置每秒非语音解码上限，省略时采用官方默认。`--point-tools` 让一个位置使用单一严格的坐标字段。`--marks` 实验性地从本帧像素提取轮廓，给模型输入加可选编号。`--only-marks` 要求单击或只读提议使用编号，双击、右击等仍需坐标。`--gallery` 把同帧全部候选放大到桌面图像下方，要求单击通过编号选择，执行器只接受原桌面坐标。模型仍需选择目标。编号或附近画面变化则丢弃。预览始终显示未经加标的原始视频。
 - 同一会话中的新文字或语音起点用带 `live-cut-` 事件 ID 的 `input.standalone_event` 表达。上个发言未结束时，引擎在该秒按照 FC 协议封闭旧发言，返回 `live_interrupted`。服务保留更正和历史，拒收旧单元和收尾单元的动作及尾音。启动时强制校验 `live_interrupt` 能力。升级此补丁需要重新执行 `live/build_omni.sh`。
 - 可选 `--screen-text` 让模型直接提出完整文字标签，再由机器上的 Apple Vision 对 Live 解码得到的原始 RGB 像素做精确匹配。模型须自己选择目标和原文。识别不连接应用、文件或控件树，也不把识别出的所有屏幕文字发送给模型。重名、部分匹配、低置信度、局部内容变化或过期时拒绝。开启这一项时在内存中最多额外保留最近 4 个单元的原始图像引用，断开时清空。小字号可在客户端改用 `--size 2560x1472`，对照时记录分辨率。
@@ -53,7 +55,7 @@ live/mac/.build/LivePreview.app/Contents/MacOS/LivePreview app \
 - [双工基准](../tests/bench_omni.py)只用合成图形和系统合成音频，还需要 ffmpeg 和本地 Tingting 声线。[图形定位诊断](../tests/bench_omni_tools.py)使用程序生成的图形和内存反馈，不连接客户端或实际输入设备。二者都不能用于生成或验收 PPT。
 
 ```sh
-.venv/bin/python -B -m unittest tests.test_omni
+.venv/bin/python -B -m unittest discover -s tests -p 'test_omni*.py'
 .venv/bin/python -B tests/bench_omni.py --seconds 300 --window kv_surgery --high 10500 --low 6100 --fc
 .venv/bin/python -B tests/bench_omni_interrupt.py --baseline
 .venv/bin/python -B tests/bench_omni_interrupt.py

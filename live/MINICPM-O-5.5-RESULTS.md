@@ -77,7 +77,7 @@ Qwen4 命中 3/3，O5 命中 0/3。此次差异在桌面事件投递前就可测
 
 ```sh
 .venv/bin/python -B tests/bench_omni_tools.py --mlx --cases 3 --seed 42165
-.venv/bin/python -B tests/bench_omni_tools.py --point-tools --slices 1 --budget 18 --seconds 8 --cases 3 --seed 42165
+.venv/bin/python -B tests/bench_omni_tools.py --point-tools --coordinates grid --slices 1 --budget 18 --seconds 8 --cases 3 --seed 42165
 ```
 
 ### 在同一套 MiniCPM-o 5.5 上切换坐标约定
@@ -108,7 +108,7 @@ Qwen4 命中 3/3，O5 命中 0/3。此次差异在桌面事件投递前就可测
 | 1126,513 | 899,600 | 946,520 | 950,519 | 590,243 | 1127,508 |
 | 1050,496 | 783,560 | 875,520 | 857,558 | 783,233 | 1053,486 |
 
-**范围限制和定位误差是两件事。** [5.5 工具定义和解析](omni/gui.py)、[握手](omni/session.py)和 [Mac 动作校验](mac/Sources/Live/DuplexCommand.swift)中约定了 0…999。这是本地接入的选择。诊断允许四位横坐标、拒绝超出实际帧的点。把 Qwen4 的坐标约定搬到 5.5 后，九个首次点击都在合法范围内，却都没有命中。横坐标 320 要落入圆心 476 附近，至少要乘 1.3875。横坐标 857 要落入圆心 1037 附近，最多乘约 1.2474。两个范围不相交，单改横向缩放系数无法同时解决这两次偏差。因此保留在线协议和现有安全校验，未向 Live 或系统发送测试动作。
+**范围限制和定位误差是两件事。** [5.5 工具定义和解析](omni/gui.py)、[握手](omni/session.py)和 [Mac 动作校验](mac/Sources/Live/DuplexCommand.swift)中约定了 0…999。这是本地接入的选择。诊断允许四位横坐标、拒绝超出实际帧的点。把 Qwen4 的坐标约定搬到 5.5 后，九个首次点击都在合法范围内，却都没有命中。横坐标 320 要落入圆心 476 附近，至少要乘 1.3875。横坐标 857 要落入圆心 1037 附近，最多乘约 1.2474。两个范围不相交，单改横向缩放系数无法同时解决这两次偏差。当时的离线比较未向 Live 或系统发送测试动作。后续像素接入结果见下节。
 
 还应区分图像预处理和坐标投影。核对本机与固定版本的 OpenBMB 视觉源文件一致。根据[单片分支](https://github.com/OpenBMB/llama.cpp-omni/blob/de250a94fbeb31711891e702b12963002bf676a7/tools/omni/vision.cpp#L3366-L3433)和[缩放函数](https://github.com/OpenBMB/llama.cpp-omni/blob/de250a94fbeb31711891e702b12963002bf676a7/tools/omni/vision.cpp#L3536-L3550)，本机加载的 image_size 为 448，patch_size 为 14，单片模式把 1280×736 整帧缩到 616×336。[Qwen4 MLX](backends/mlx_model.py)则校验处理后的网格与源帧一致。缩图会改变视觉细节，不能据此推导出固定落点偏差或判定模型权重有缺陷。此次没有在 PowerPoint 中操作，也不测系统实际收到的鼠标位置。
 
@@ -116,6 +116,19 @@ Qwen4 命中 3/3，O5 命中 0/3。此次差异在桌面事件投递前就可测
 .venv/bin/python -B tests/bench_omni_tools.py --point-tools --coordinates compare --slices 1 --budget 18 --seconds 8 --cases 9 --seed 42165
 .venv/bin/python -B tests/bench_omni_tools.py --point-tools --coordinates overview --slices 1 --budget 18 --seconds 8 --cases 9 --seed 42165
 .venv/bin/python -B tests/bench_omni_tools.py --mlx --cases 9 --seed 42165
+```
+
+### 源帧像素接入后的复测
+
+新版 [Live 会话](omni/session.py)和 [Mac 执行端](mac/Sources/Live/DuplexCommand.swift)按源帧的宽高分别验证位置。[工具提示和解析](omni/gui.py)共用这组尺寸。编号、文字定位和直接报点都保留源帧像素。旧版已授权客户端仍用旧传输范围，由新服务在动作下发前做一次转换。此改动没有修改采集分辨率、视觉切片或模型权重。
+
+- 新版 Swift 离线检查将正确的源像素送入实际坐标映射代码。1280×736 的 2,020 个样本和 2560×1472 的 4,036 个样本回投误差均为 0.0000 像素。分别核对两轴上限、拖动终点、滚动和超范围拒绝。没有投递真实系统事件。
+- 2560×1472 合成视频经过真实的帧重建、双工会话、本地 5.5 和动作打包，输出在内存中截获。新协议得到 (936,683)，旧协议得到 (365,464)，与按宽高转换后取整一致。这一目标在画面右侧，两个报点均未命中。另用确定的四位数输入验证 (2559,1471) 原样通过新协议，旧协议收到 (999,999)。
+- 连续切换会话时复现过单实例引擎尚在释放上一个连接的拒绝。仅对初始化阶段明确返回的 `session_limit_reached` 做有限重试。新旧两种顺序都复测通过，已接受的指令不会因这项重试而重发。
+- 使用与 Live 相同的像素提示和正式动作解析器，复测上表九张 1280×736 合成图。九个有效首点与上表的 5.5 原图像素列逐点相同，命中 0/9，平均距离 148.36 像素。这个修复解决了四位数无法输入和每轴边界不匹配，尚未解决目标定位。本轮没有启动或替换已授权的桌面程序，没有生成或验收 PPT。
+
+```sh
+.venv/bin/python -B tests/bench_omni_tools.py --point-tools --coordinates pixels --slices 1 --budget 18 --seconds 8 --cases 9 --seed 42165
 ```
 
 ### 重新对照的验收条件

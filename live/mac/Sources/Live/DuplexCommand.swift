@@ -2,7 +2,7 @@ import Foundation
 
 /// Server-side validation is repeated at the boundary to the real input device.
 enum DuplexCommand {
-    static func valid(_ program: String, steps: [Step]) -> Bool {
+    static func valid(_ program: String, steps: [Step], units: (Double, Double)) -> Bool {
         guard steps.count == 1, program.hasPrefix("«"), program.hasSuffix("»") else { return false }
         switch steps[0] {
         case .text(let text):
@@ -23,9 +23,10 @@ enum DuplexCommand {
                 guard let n = Int(word), String(n) == word else { return false }
                 if name == "scroll" && i == 0 {
                     if n == 0 || !(-20...20).contains(n) { return false }
-                } else if !(0...999).contains(n) { return false }
+                }
             }
-            return true
+            // Share the per-axis bounds check, including both drag points and the scroll target.
+            return WindowInput.problem(steps[0], units: units) == nil
         case .bad: return false
         }
     }

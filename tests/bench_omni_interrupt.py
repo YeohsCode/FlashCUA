@@ -12,7 +12,7 @@ CORRECT = "停止数数。现在只说“收到”，然后安静等待。"
 
 
 async def probe(instance, cfg, audio):
-    system, tools = gui.prompt(False, True)
+    system, tools = gui.prompt(False, True, size=(1280, 736))
     payload = wire.init(system, tools, audio=True, slices=1, budget=15)
     async with instance.connect(payload) as ws:
         t = time.monotonic()

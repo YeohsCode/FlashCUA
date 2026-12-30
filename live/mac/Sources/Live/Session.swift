@@ -124,8 +124,9 @@ final class Session {
         guard checkFocus() else { return }
         if hands.pointerOnly { lock.withLock { windowFrames.interrupt(stop: true) } }
         if let omni {
-            hands.units = (999, 999)
-            ctrl(["omni": 1, "execute": omni.execute == true, "voice": omni.voice == true])
+            let handshake = omni.omniHandshake(width: Eyes.w, height: Eyes.h)
+            hands.units = handshake.units
+            ctrl(handshake.control)
         }
         eyes.forget()
         ctrl(["utc_base_ms": Date().timeIntervalSince1970 * 1000 - Clock.ms()])
@@ -199,7 +200,8 @@ final class Session {
                     }
                     note(["said": x, "at": end ?? t, "lastSound": o["last"] ?? t]); onHeard?(x, end ?? t)
                 }
-                else if let u = o["units"] as? [Double], u.count == 2 { hands.units = (u[0], u[1]) }
+                // Omni input limits are pinned locally, even if a later message supplies units.
+                else if omni == nil, let u = o["units"] as? [Double], u.count == 2 { hands.units = (u[0], u[1]) }
                 else if o["resync"] != nil { note(["resync": t]); eyes.forget() }
                 else if o["stuck"] != nil { if hands.pointerOnly || hands.pid != nil { interrupt(stop: true) }; note(["stuck": t]); onStuck?(o["token_limit"] as? Int, o["omni_stop"] as? String) }
                 else if let turn = o["turn"] as? [String: Any] { note(["turn": turn]); onTurn?(turn) } else { note(o) }
@@ -223,7 +225,7 @@ final class Session {
             if text.count > a.used {
                 let steps = a.reader.feed(text.dropFirst(a.used)); a.used = text.count
                 if let stamp, (!acceptsIntent(stamp) || omni?.execute != true || !fin ||
-                               i != d.count || !DuplexCommand.valid(text, steps: steps)) {
+                               i != d.count || !DuplexCommand.valid(text, steps: steps, units: hands.units)) {
                     a.bad = true
                     ctrl(["error": "refused command", "act": Int(n), "did": Int(n), "done": Clock.ms()])
                 }

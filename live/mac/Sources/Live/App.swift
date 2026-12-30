@@ -306,7 +306,7 @@ import SwiftUI
                 } else if event["halted"] as? Bool == true {
                     self.state = .ready
                 } else if let p = event["proposal"] as? String {
-                    self.result = "Proposed " + p + " / 999"
+                    self.result = "Proposed " + p + (local.pixelCoordinates == true ? " px" : " / 999")
                     self.endedAt = Clock.ms()
                     self.state = .ready
                 } else if event["reply_end"] as? Bool == true, local.execute != true {

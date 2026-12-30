@@ -8,7 +8,7 @@ CONTEXT = """你是用户的桌面助手。你接收连续的主屏幕视频、�
 没有请求时安静等待。无需逐步解说。问题按当前画面回答。"""
 POLICY = """
 用户要求操作时，请亲自使用工具完成。应用可以从可见图标打开。只用可见图形界面、鼠标和正文输入。
-根据完整画面定位，左上角为(0,0)，右下角为(999,999)。一次只发一个动作，然后看新画面确认结果。
+根据完整画面定位，{coordinates}。一次只发一个动作，然后看新画面确认结果。
 回执仅代表输入状态。没有达到预期时重新观察，换一种可见的操作方式。不要反复点击同一位置。
 输入前先确认可编辑区已取得焦点。正文和布局由任务内容决定。不得通过命令、脚本、快捷键或剪贴板操作。
 不要触碰系统权限或安全提示框。保护已有文件和未保存内容。创建新内容用新稿。不要查看无关隐私、登录、发送、购买、覆盖、删除或更改系统设置。
@@ -17,7 +17,7 @@ POLICY = """
 VOICE = """当收到“语音插话”事件时先听清用户。用 voice_intent 区分新指令、追问、停止和环境声音。
 只有清晰的执行指令才可以选择 task。追问只回答。不要把自己的语音或环境声当成指令。
 """
-OBSERVE = """只观察和回答。你没有桌面操作权限。用户询问位置时用对应的位置提议工具回答。坐标相对整张画面，左上角为(0,0)，右下角为(999,999)。请只提出一次，每个坐标为整数。"""
+OBSERVE = """只观察和回答。你没有桌面操作权限。用户询问位置时用对应的位置提议工具回答。坐标相对整张画面，{coordinates}。请只提出一次，每个坐标为整数。"""
 
 
 def function(name, description, props):
@@ -26,20 +26,32 @@ def function(name, description, props):
         "parameters": {"type": "object", "properties": props, "required": list(props)}}}
 
 
-POS = {"type": "integer", "minimum": 0, "maximum": 999}
-XY = {"x": POS, "y": POS}
 TEXT = {"type": "string"}
 POINTER = {"click": "单击", "double": "双击", "right": "右击", "move": "悬停"}
 
 
-POINT = {"point": {"type": "string", "description": "中心坐标 x,y，两个0到999之间的整数"}}
+def frame_size(value):
+    # The Live frame header uses unsigned 16-bit dimensions.
+    if (type(value) not in (tuple, list) or len(value) != 2 or
+            any(type(n) is not int or not 2 <= n <= 65535 for n in value)):
+        raise ValueError("invalid_frame_size")
+    return tuple(value)
 
 
-def prompt(execute, voice, *, point_tools=False, marks=False, only_marks=False, gallery=False, screen_text=False):
+def prompt(execute, voice, *, size, point_tools=False, marks=False, only_marks=False, gallery=False,
+           screen_text=False):
+    w, h = frame_size(size)
+    where = f"画面为{w}x{h}，使用像素坐标，左上角为(0,0)，右下角为({w-1},{h-1})"
+    description = f"中心像素坐标 x,y，整数x从0到{w-1}，整数y从0到{h-1}"
     only_marks = only_marks or gallery
     marks = marks or only_marks
-    pos = POINT if point_tools else XY
-    end = {"end": {"type": "string", "description": "终点(x,y)"}} if point_tools else {"x2": POS, "y2": POS}
+    if point_tools:
+        pos = {"point": {"type": "string", "description": description}}
+        end = {"end": {"type": "string", "description": "终点(x,y)"}}
+    else:
+        pos = {axis: {"type": "integer", "minimum": 0, "maximum": length-1}
+               for axis, length in (("x", w), ("y", h))}
+        end = {"x2": pos["x"], "y2": pos["y"]}
     marker = "click_mark" if execute else "propose_mark"
     guide = (f"画面上的黄色小标签是位置编号。目标有编号时用 {marker} 选择目标旁边的编号。"
              "编号可能随画面变化。先确认当前目标再选择。") if marks else ""
@@ -58,7 +70,7 @@ def prompt(execute, voice, *, point_tools=False, marks=False, only_marks=False, 
         guide += f"文字目标如菜单、按钮必须使用 {literal} 指定其显示原文。只有图标才使用位置编号。"
     if not execute:
         markers = labels + markers
-        return CONTEXT + OBSERVE + guide, markers if only_marks else markers + [function("propose", "指出可见目标的位置，不执行动作", pos)]
+        return CONTEXT + OBSERVE.format(coordinates=where) + guide, markers if only_marks else markers + [function("propose", "指出可见目标的位置，不执行动作", pos)]
     tools = [function(name, label + "可见位置", pos) for name, label in POINTER.items()]
     tools += [
         function("drag", "从起点拖到终点", pos | end),
@@ -74,7 +86,7 @@ def prompt(execute, voice, *, point_tools=False, marks=False, only_marks=False, 
         tools = [tool for tool in tools if tool["function"]["name"] != "click"]
         if not gallery and not screen_text:
             guide = "画面上的黄色小标签是位置编号。要单击时请用 click_mark 选择目标旁边的编号。"
-    return CONTEXT + POLICY + (VOICE if voice else "") + guide, labels + markers + tools
+    return CONTEXT + POLICY.format(coordinates=where) + (VOICE if voice else "") + guide, labels + markers + tools
 
 
 @dataclass(frozen=True)
@@ -100,18 +112,23 @@ def parse_failure(error):
     return "tool_format"
 
 
-def coordinates(value):
+def coordinates(value, size):
     if type(value) is not str:
         raise ValueError("invalid_point")
     if value.startswith("(") and value.endswith(")"):
         value = value[1:-1]
-    match = re.fullmatch(r" *([0-9]{1,3}) *, *([0-9]{1,3}) *", value)
+    match = re.fullmatch(r" *([0-9]{1,5}) *, *([0-9]{1,5}) *", value)
     if not match:
         raise ValueError("invalid_point")
-    return tuple(map(int, match.groups()))
+    a, b = map(int, match.groups())
+    w, h = frame_size(size)
+    if a >= w or b >= h:
+        raise ValueError("out_of_range")
+    return a, b
 
 
-def parse(call, *, point_tools=False):
+def parse(call, *, size, point_tools=False, legacy_wire=False):
+    w, h = frame_size(size)
     if type(call) is not dict or set(call) != {"name", "arguments"}:
         raise ValueError("invalid_call")
     name, args = call["name"], call["arguments"]
@@ -125,16 +142,18 @@ def parse(call, *, point_tools=False):
     if point_tools and name in (*POINTER, "propose", "drag", "scroll"):
         extra = {"drag": ("end",), "scroll": ("amount",)}.get(name, ())
         require("point", *extra)
-        x, y = coordinates(args["point"])
+        x, y = coordinates(args["point"], size)
         args = {k: v for k, v in args.items() if k != "point"} | {"x": x, "y": y}
         if name == "drag":
-            args["x2"], args["y2"] = coordinates(args.pop("end"))
+            args["x2"], args["y2"] = coordinates(args.pop("end"), size)
 
-    def number(field, low=0, high=999):
+    def coordinate(field):
         n = args[field]
-        if type(n) is not int or not low <= n <= high:
+        length = w if field in ("x", "x2") else h
+        if type(n) is not int or not 0 <= n < length:
             raise ValueError("out_of_range")
-        return str(n)
+        # Only a pre-pixel Live binary needs its original transport encoding.
+        return str(round(n * 999 / (length-1)) if legacy_wire else n)
 
     def words(field):
         s = args[field]
@@ -145,17 +164,20 @@ def parse(call, *, point_tools=False):
 
     if name in POINTER or name == "propose":
         require("x", "y")
-        arg = [number("x"), number("y")]
+        arg = [coordinate("x"), coordinate("y")]
         if name == "propose":
             return Action("propose", message=",".join(arg))
     elif name == "drag":
         require("x", "y", "x2", "y2")
-        arg = [number(k) for k in ("x", "y", "x2", "y2")]
+        arg = [coordinate(k) for k in ("x", "y", "x2", "y2")]
     elif name == "scroll":
         require("x", "y", "amount")
-        arg = [number("amount", -20, 20), number("x"), number("y")]
-        if arg[0] == "0":
+        amount = args["amount"]
+        if type(amount) is not int or not -20 <= amount <= 20:
+            raise ValueError("out_of_range")
+        if amount == 0:
             raise ValueError("zero_scroll")
+        arg = [str(amount), coordinate("x"), coordinate("y")]
     elif name == "type_text":
         require("text")
         arg = [json.dumps(words("text"), ensure_ascii=False)]

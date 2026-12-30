@@ -9,7 +9,7 @@ import tempfile
 import unittest
 from types import SimpleNamespace
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import AsyncMock, MagicMock, patch
 
 import numpy as np
 from PIL import Image
@@ -109,6 +109,7 @@ class ClientPolicy(unittest.TestCase):
                 self.assertEqual(caps["asr"], "omni-v1")
                 self.assertFalse(caps["execute"])
                 self.assertTrue(caps["voice"])
+                self.assertTrue(caps["pixel_coordinates"])
             self.assertFalse(path.exists())
             backend = backends.load("minicpmo55")
             settings = dict(dump=False, voice=True, execute=False)
@@ -120,12 +121,12 @@ class ClientPolicy(unittest.TestCase):
 
     def test_types_and_limits(self):
         def parse(name, **kw):
-            return gui.parse(dict(name=name, arguments=kw)).program.decode()
+            return gui.parse(dict(name=name, arguments=kw), size=(1280, 1024)).program.decode()
         self.assertEqual(parse("click", x=0, y=999), "«click!0,999»")
         self.assertEqual(parse("scroll", x=12, y=34, amount=-2), "«scroll!-2,12,34»")
         self.assertEqual(parse("drag", x=0, y=0, x2=1, y2=1), "«drag!0,0,1,1»")
         for name, args in (("key", {"text": "command+n"}), ("press", {}),
-                           ("click", dict(x=True, y=0)), ("click", dict(x=1000, y=0)),
+                           ("click", dict(x=True, y=0)), ("click", dict(x=1280, y=0)),
                            ("click", dict(x=1, y=4, modifiers="cmd")), ("click", dict(x=1)),
                            ("double", dict(x=1.5, y=0)), ("move", dict(x=-1, y=4)),
                            ("scroll", dict(x=1, y=3, amount=0)), ("type_text", dict(text="\t")),
@@ -137,7 +138,7 @@ class ClientPolicy(unittest.TestCase):
 
     def test_compact_pointer(self):
         def parse(name, **args):
-            return gui.parse(dict(name=name, arguments=args), point_tools=True).program.decode()
+            return gui.parse(dict(name=name, arguments=args), size=(1280, 1024), point_tools=True).program.decode()
         self.assertEqual(parse("click", point="(023, 999)"), "«click!23,999»")
         self.assertEqual(parse("drag", point="(1,2)", end="(3,4)"), "«drag!1,2,3,4»")
         self.assertEqual(parse("scroll", point="(1,2)", amount=-3), "«scroll!-3,1,2»")
@@ -168,6 +169,41 @@ class ClientPolicy(unittest.TestCase):
         self.assertEqual(audio.take(2000), protocol.SILENCE)
 
 
+class EngineHandshake(unittest.IsolatedAsyncioTestCase):
+    async def test_only_retry_transient_refusal_before_first_input(self):
+        busy = dict(type="session.closed", reason="session_limit_reached")
+        other = dict(type="session.closed", reason="wrong_config")
+        ready = dict(type="session.created", live_memory_media=1)
+        payload = dict(mode="full_duplex", fc_duplex=False)
+        http = MagicMock()
+        ws = http.ws_connect.return_value.__aenter__.return_value
+        ws.receive_json = AsyncMock(side_effect=[busy, ready, other])
+        ws.send_json = AsyncMock()
+        client = engine.Engine(None, http, None, False)
+        async with client.connect(payload) as connected:
+            self.assertIs(connected, ws)
+        self.assertEqual(ws.send_json.await_count, 2)
+        with self.assertRaisesRegex(RuntimeError, "handshake failed"):
+            async with client.connect(payload):
+                self.fail("must reject invalid session")
+        self.assertEqual(ws.send_json.await_count, 3)
+        for call in ws.send_json.await_args_list:
+            self.assertEqual(call.args[0]["type"], "session.init")
+
+    async def test_session_failure_does_not_replay_input(self):
+        http = MagicMock()
+        ws = http.ws_connect.return_value.__aenter__.return_value
+        ws.receive_json = AsyncMock(return_value=dict(type="session.created", live_memory_media=1))
+        ws.send_json = AsyncMock()
+        client = engine.Engine(None, http, None, False)
+        with self.assertRaisesRegex(RuntimeError, "after input"):
+            async with client.connect(dict(mode="full_duplex", fc_duplex=False)) as connected:
+                await connected.send_json(dict(type="input.append"))
+                raise RuntimeError("after input")
+        self.assertEqual(http.ws_connect.call_count, 1)
+        self.assertEqual(ws.send_json.await_count, 2)
+
+
 class FakeLink:
     def __init__(self):
         self.rows = []
@@ -178,8 +214,16 @@ class FakeLink:
 
 class DuplexSafety(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
+        self.connect()
+
+    def connect(self, w=64, h=32, *, legacy=False):
         self.link = FakeLink()
         self.s = Duplex(None, self.link, None, {"voice": True, "execute": True})
+        self.size = w, h
+        if legacy:
+            self.ctrl(omni=1, voice=True, execute=True)
+        else:
+            self.ctrl(omni=2, frame_size=[w, h], voice=True, execute=True)
         self.s._say(now(), 10., "任务")
         self.frame(0, 100.)
         self.s._reset_stream()
@@ -188,8 +232,10 @@ class DuplexSafety(unittest.IsolatedAsyncioTestCase):
         self.start(0, 10.)
 
     def frame(self, n, t, acted=0, value=0):
-        self.s.latest = SimpleNamespace(n=n, at=now(), t=t, acted=acted,
-                                          w=64, h=32, raw=bytes([value])*6144)
+        w, h = self.size
+        frame = SimpleNamespace(n=n, at=now(), t=t, acted=acted,
+                                w=w, h=h, raw=bytes([value])*(w*h*3))
+        self.s._frame(frame, frame.raw)
 
     def start(self, unit, intent):
         self.s.inflight[str(unit)] = Source.capture(self.s.latest, intent)
@@ -202,6 +248,51 @@ class DuplexSafety(unittest.IsolatedAsyncioTestCase):
 
     def ctrl(self, **fields):
         self.s._ctrl(now(), wire.ctrl(**fields))
+
+    async def test_native_pixel_command_and_old_client_transport(self):
+        for legacy in (False, True):
+            self.connect(2560, 1472, legacy=legacy)
+            self.s.o.update(point_tools=True)
+            self.assertTrue(self.s.ready)
+            if legacy:
+                kind, msg = self.link.rows.pop()
+                self.assertEqual((kind, json.loads(msg)), (wire.LOG, {"units": [999, 999]}))
+            for part in ("begin", "done"):
+                self.tool(part, args={"point": "2559,1471"})
+            expected = "«click!999,999»" if legacy else "«click!2559,1471»"
+            self.assertEqual(self.link.rows, [(wire.COMMAND, ACTION.pack(10.) +
+                             wire.tokens([(1, 0, True, expected.encode())]))])
+
+    async def test_old_client_still_checks_the_source_frame_before_conversion(self):
+        self.connect(1280, 736, legacy=True)
+        self.link.rows.clear()
+        for part in ("begin", "done"):
+            self.tool(part, args={"x": 900, "y": 900})
+        self.assertFalse(self.link.rows)
+        self.assertEqual(self.s.events[-1]["content"]["status"], "invalid_arguments")
+
+    async def test_handshake_and_image_must_agree_in_either_order(self):
+        for frame_first in (False, True):
+            for size in ([1280, 720], None, [0, 736], [1280, True], [1280.0, 736], [65536, 736]):
+                self.link = FakeLink()
+                self.s = Duplex(None, self.link, None, {"voice": False, "execute": True})
+                self.size = (1280, 736)
+                if frame_first:
+                    self.frame(0, 0.)
+                self.ctrl(omni=2, frame_size=size, voice=False, execute=True)
+                if not frame_first:
+                    self.frame(0, 0.)
+                self.assertTrue(self.s.closed)
+                self.assertEqual(json.loads(self.link.rows[-1][1])["omni_stop"], "frame_size_mismatch")
+
+    async def test_size_change_during_tool_call_never_issues_input(self):
+        self.tool("begin")
+        self.size = 32, 64
+        self.frame(1, 110.)
+        self.tool("done")
+        self.assertTrue(self.s.closed)
+        self.assertFalse(any(kind == wire.COMMAND for kind, _ in self.link.rows))
+        self.assertFalse(self.s.enabled)
 
     async def test_result_needs_matching_receipt_and_new_frame(self):
         self.tool("begin")
@@ -320,6 +411,7 @@ class DuplexSafety(unittest.IsolatedAsyncioTestCase):
         self.s.latest.raw = bytes(current.size)
         s._handle(ev, match)
         self.assertEqual(self.link.rows[0][0], wire.COMMAND)
+        self.assertEqual(s.delivery.action.program, "«click!30,14»".encode())
         self.assertNotIn("Visible", json.dumps(server.timings(s.log)))
         self.assertNotIn("Visible", str(self.link.rows))
         for label in ["", "data\x00text", "a"*97, "a\nb", 111, None]:
@@ -357,7 +449,7 @@ class DuplexSafety(unittest.IsolatedAsyncioTestCase):
         self.tool("begin")
         end()
         self.assertEqual(len(self.link.rows), 1)
-        self.tool("done", name="propose", args=dict(x=300,y=100))
+        self.tool("done", name="propose", args=dict(x=30,y=10))
         end()
         self.assertEqual(len(self.link.rows), 3)
         self.assertTrue(json.loads(self.link.rows[-1][1])["reply_end"])
@@ -376,10 +468,11 @@ class DuplexSafety(unittest.IsolatedAsyncioTestCase):
     @unittest.skipUnless(importlib.util.find_spec("cv2"), "optional pixel labels")
     async def test_mark_needs_stable_pixel_evidence(self):
         from omni import marks
+        self.connect(512, 288)
         self.s.o.update(marks=True)
         a = np.full((288, 512, 3), 255, dtype=np.uint8)
         a[102:135, 155:186] = 0
-        self.s.latest.w, self.s.latest.h, self.s.latest.raw = 512, 288, a.tobytes()
+        self.s.latest.raw = a.tobytes()
         self.start(1, 10.)
         src = self.s.units[1]
         self.s._image(src, self.s.latest)
@@ -398,6 +491,8 @@ class DuplexSafety(unittest.IsolatedAsyncioTestCase):
             self.tool(part, 1, "b", "click_mark", dict(id=key))
         self.assertEqual(self.link.rows[0][0], wire.COMMAND)
         self.assertEqual(len(self.link.rows), 1)
+        box = src.marks[key]
+        self.assertEqual(self.s.delivery.action.program, f"«click!{box.x},{box.y}»".encode())
 
     @unittest.skipUnless(importlib.util.find_spec("cv2"), "optional pixel labels")
     async def test_gallery_retains_adjacent_candidates_and_original_screen_space(self):
@@ -415,15 +510,14 @@ class DuplexSafety(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(len(choices), 18)
             for k, box in choices.items():
                 self.assertTrue(np.all(rgb[box.y,box.x] == [20,30,100]))
-                x, y = box.point(1280,736)
-                self.assertLessEqual(max(x,y), 999)
-        _, observe = gui.prompt(False, False, gallery=True)
+                self.assertTrue(0 <= box.x < 1280 and 0 <= box.y < 736)
+        _, observe = gui.prompt(False, False, size=(1280, 736), gallery=True)
         self.assertEqual([t["function"]["name"] for t in observe], ["propose_mark"])
-        control, _ = gui.prompt(True, False, gallery=True)
+        control, _ = gui.prompt(True, False, size=(1280, 736), gallery=True)
         self.assertIn("click_mark", control)
 
     async def test_restrict_single_clicks_to_labelled_positions(self):
-        _, tools = gui.prompt(True, False, only_marks=True)
+        _, tools = gui.prompt(True, False, size=(1280, 736), only_marks=True)
         names = {item["function"]["name"] for item in tools}
         self.assertIn("click_mark", names)
         self.assertNotIn("click", names)

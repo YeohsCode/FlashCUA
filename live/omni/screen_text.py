@@ -61,4 +61,4 @@ def fixed_point(box, original, final, current):
     for other in (final, current):
         if not first.size or np.mean(np.abs(first - other[crop]) > 24) > .015:
             raise ValueError("stale_label")
-    return dict(x=round(999*x/(w-1)), y=round(999*y/(h-1)))
+    return dict(x=x, y=y)

@@ -1,7 +1,6 @@
 """Offline O5 tool protocol probe. Generated geometry only. Has no Live input link."""
 import argparse
 import asyncio
-import copy
 import re
 import time
 
@@ -31,51 +30,37 @@ MODES = ("grid", "pixels", "qwen")
 OVERVIEW = (616, 336)
 
 
-def instructions(cfg, mode):
-    """Change only the coordinate instructions, keeping O5's point tool schema."""
-    system, tools = gui.prompt(True, cfg.voice, point_tools=cfg.point_tools, marks=cfg.marks, only_marks=cfg.only_marks,
-                               gallery=cfg.gallery)
-    if mode == "grid":
-        return system, tools
+def space(mode):
     # FlashCUA's Qwen hint says 720, but execution always uses all 736 rows.
-    width, height = {"pixels": (1280, 736), "qwen": (1280, 720), "overview": OVERVIEW}[mode]
-    grid = "左上角为(0,0)，右下角为(999,999)"
-    if system.count(grid) != 1:
-        raise ValueError("unexpected O5 coordinate prompt")
-    system = system.replace(grid, f"画面为{width}x{height}，使用像素坐标，左上角为(0,0)，右下角为({width-1},{height-1})")
-    tools = copy.deepcopy(tools)
-    for tool in tools:
-        props = tool["function"]["parameters"]["properties"]
-        if "point" in props:
-            props["point"] = {"type": "string", "description":
-                              f"中心像素坐标 x,y，整数x从0到{width-1}，整数y从0到{height-1}"}
+    return {"grid": (1000, 1000), "overview": OVERVIEW, "pixels": (1280, 736), "qwen": (1280, 736)}[mode]
+
+
+def instructions(cfg, mode):
+    """Use Live's actual model contract, varying only coordinate instructions."""
+    size = (1280, 720) if mode == "qwen" else space(mode)
+    system, tools = gui.prompt(True, cfg.voice, size=size, point_tools=cfg.point_tools, marks=cfg.marks,
+                               only_marks=cfg.only_marks, gallery=cfg.gallery)
+    if mode == "grid":
+        # Retain the historical baseline only in this offline probe.
+        system = system.replace("画面为1000x1000，使用像素坐标，", "")
+        for tool in tools:
+            props = tool["function"]["parameters"]["properties"]
+            if "point" in props:
+                props["point"]["description"] = "中心坐标 x,y，两个0到999之间的整数"
     return system, tools
 
 
 def click_position(call, mode, point_tools):
-    """Return the first action's source-frame coordinates without emitting input."""
-    if mode != "grid" and isinstance(call, dict) and call.get("name") == "click":
-        args = call.get("arguments")
-        if (set(call) != {"name", "arguments"} or type(args) is not dict or
-                set(args) != {"point"} or type(args["point"]) is not str):
-            raise ValueError("invalid_fields")
-        value = args["point"]
-        if value.startswith("(") and value.endswith(")"):
-            value = value[1:-1]
-        match = re.fullmatch(r" *([0-9]{1,4}) *, *([0-9]{1,3}) *", value)
-        if not match:
-            raise ValueError("invalid_point")
-        a, b = map(int, match.groups())
-        width, height = OVERVIEW if mode == "overview" else (1280, 736)
-        if a >= width or b >= height:
-            raise ValueError("out_of_range")
-        return "click", (a*1279/(width-1), b*735/(height-1))
-    action = gui.parse(call, point_tools=point_tools)
+    """Validate with Live's parser and score the resulting wire coordinates."""
+    w, h = space(mode)
+    action = gui.parse(call, size=(w, h), point_tools=point_tools)
     if action.kind != "click":
         return action.kind, None
-    args = call["arguments"]
-    a, b = gui.coordinates(args["point"]) if point_tools else (args["x"], args["y"])
-    return action.kind, (a*1279/999, b*735/999)
+    match = re.fullmatch(r"«click!([0-9]+),([0-9]+)»", action.program.decode())
+    if not match:
+        raise AssertionError("unexpected click packet")
+    a, b = map(int, match.groups())
+    return action.kind, (a*1279/(w-1), b*735/(h-1))
 
 
 async def probe(instance, cfg, x, y, mode):
@@ -95,7 +80,7 @@ async def probe(instance, cfg, x, y, mode):
         t = time.monotonic()
         elapsed = lambda: round(time.monotonic() - t, 3)
         calls = set()
-        w, h = {"grid": (1000, 1000), "overview": OVERVIEW}.get(mode, (1280, 736))
+        w, h = space(mode)
         target = (round(x*(w-1)/1279), round(y*(h-1)/735))
         report(target=target, center=[x, y], coordinates=mode, slices=cfg.slices)
 
@@ -130,7 +115,7 @@ async def probe(instance, cfg, x, y, mode):
                             if not box or set(call["arguments"]) != {"id"}:
                                 raise ValueError("unknown_mark")
                             report(mark=key, unit=i)
-                            a, b = box.point(1280,736)
+                            a, b = round(box.x*(w-1)/1279), round(box.y*(h-1)/735)
                             call = {"name": "click", "arguments": {"x": a, "y": b}}
                         kind, point = click_position(call, mode, cfg.point_tools)
                         if point is not None:
@@ -227,8 +212,8 @@ if __name__ == "__main__":
     parser.add_argument("--slices", type=int, default=1)
     parser.add_argument("--seconds", type=int, default=8)
     parser.add_argument("--cases", type=int, default=1)
-    parser.add_argument("--coordinates", choices=(*MODES, "compare", "overview"), default="grid",
-                        help="O5 point-tool coordinate convention (offline only)")
+    parser.add_argument("--coordinates", choices=(*MODES, "compare", "overview"), default="pixels",
+                        help="O5 source pixels by default. Compare runs grid, pixels and Qwen hints.")
     parser.add_argument("--seed", type=int, help="draw fresh positions for a held-out check")
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--mlx", action="store_true", help="first proposal only, same positions via local Qwen4")
@@ -240,8 +225,10 @@ if __name__ == "__main__":
     parser.add_argument("--high", type=int, default=10500)
     parser.add_argument("--low", type=int, default=6100)
     cfg = parser.parse_args()
-    if cfg.coordinates != "grid" and not cfg.point_tools:
-        parser.error("--coordinates other than grid requires --point-tools")
+    if cfg.coordinates in ("compare", "qwen", "overview") and not cfg.point_tools:
+        parser.error("coordinate ablations require --point-tools")
+    if cfg.mlx and cfg.coordinates != "pixels":
+        parser.error("--mlx uses its own pixel convention")
     if cfg.coordinates == "overview" and cfg.slices != 1:
         parser.error("--coordinates overview requires --slices 1")
     if cfg.cases < 1:

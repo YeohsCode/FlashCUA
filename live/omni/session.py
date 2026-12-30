@@ -41,6 +41,8 @@ class Duplex(FrameReceiver):
         self.dumping, self.log, self.early = [], [], []
         self.pix = self.latest = self.film = None
         self.have, self.resyncs, self.view = wire.NONE, 0, 0
+        self.frame_size = None
+        self.legacy_wire = False
         self.audio = AudioWindow()
         self.intent = 0.
         self.enabled = self.await_voice = self.restart = self.terminal = False
@@ -75,7 +77,30 @@ class Duplex(FrameReceiver):
                 self.audio.listen(False, 0)
                 self._send(voice_error=True)
 
+    def _pin_size(self, size):
+        # The prompt and KV session describe one immutable source rectangle.
+        try:
+            size = gui.frame_size(size)
+        except ValueError:
+            return False
+        if self.frame_size is None:
+            self.frame_size = size
+        return self.frame_size == size
+
+    def _stop_geometry(self):
+        self._cancel()
+        self.closed = True
+        self.wake.set()
+        self._send(stuck=True, omni_stop="frame_size_mismatch")
+
     def _frame(self, frame, raw):
+        if self.closed:
+            return
+        if not self._pin_size((frame.w, frame.h)):
+            self._stop_geometry()
+            return
+        if self.latest is None:
+            self.wake.set()
         self.latest = frame
         if self.delivery:
             self._check_delivery()
@@ -115,12 +140,23 @@ class Duplex(FrameReceiver):
         if "ping" in msg:
             self._send(pong=msg["ping"], at=now())
         if "omni" in msg:
-            if (msg["omni"] != 1 or msg.get("voice") is not self.o["voice"] or
-                    msg.get("execute") is not self.o["execute"]):
+            version = msg["omni"]
+            if (type(version) is not int or version not in (1, 2) or self.ready or
+                    msg.get("voice") is not self.o["voice"] or
+                    msg.get("execute") is not self.o["execute"] or
+                    (version == 1 and "frame_size" in msg)):
                 self.closed = True
-            else:
-                self.ready = True
+                self.wake.set()
+                return
+            self.legacy_wire = version == 1
+            if self.legacy_wire:
                 self._send(units=[999, 999])
+            elif not self._pin_size(msg.get("frame_size")):
+                self._stop_geometry()
+                return
+            # Pixel clients already know their own bounds. Never rely on a LOG
+            # packet arriving before a COMMAND on a different transport stream.
+            self.ready = True
             self.wake.set()
         if "mic" in msg:
             self.audio.listen(msg["mic"] is True and self.o["voice"], msg["mic_at"])
@@ -188,6 +224,9 @@ class Duplex(FrameReceiver):
         if (not original or not source or self.terminal or original.intent != self.intent or
                 source.intent != self.intent or self.intent == 0):
             return self._reject(call_id, "cancelled")
+        if (self.closed or original.size != self.frame_size or source.size != self.frame_size or
+                self.latest is None or (self.latest.w, self.latest.h) != self.frame_size):
+            return self._reject(call_id, "frame_size_mismatch")
         if ev.get("error"):
             return self._reject(call_id, gui.parse_failure(ev["error"]))
         call = ev.get("call")
@@ -216,7 +255,8 @@ class Duplex(FrameReceiver):
             except ValueError:
                 return self._reject(call_id, "stale_or_invalid_mark")
         try:
-            action = gui.parse(selected or call, point_tools=not selected and self.o.get("point_tools", False))
+            action = gui.parse(selected or call, size=source.size, legacy_wire=self.legacy_wire,
+                               point_tools=not selected and self.o.get("point_tools", False))
         except ValueError:
             return self._reject(call_id, "invalid_arguments")
         if action.kind == "propose" and not self.o["execute"]:
@@ -455,7 +495,9 @@ class Duplex(FrameReceiver):
         receiver.start()
         try:
             async with asyncio.timeout(10):
-                while not self.closed and not self.ready:
+                # A v1 client doesn't advertise its size. Also check the first
+                # actual frame against v2 before allocating the model session.
+                while not self.closed and (not self.ready or self.latest is None):
                     self.wake.clear()
                     await self.wake.wait()
             while not self.closed:
@@ -467,6 +509,8 @@ class Duplex(FrameReceiver):
                 await self.stream()
         except (ConnectionError, asyncio.CancelledError):
             raise
+        except TimeoutError:
+            self._send(stuck=True, omni_stop="no_video" if self.ready and self.latest is None else "protocol")
         except Exception as exc:
             # Third-party exceptions and raw WS bodies may contain user content.
             reason = str(exc) if isinstance(exc, StopRun) else type(exc).__name__

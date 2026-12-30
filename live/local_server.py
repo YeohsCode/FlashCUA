@@ -28,7 +28,7 @@ def endpoint(run, port, key, *, omni=None):
         data = {"relay": f"127.0.0.1:{port}", "key": key, "asr": "0"}
         if omni is not None:
             # A pre-duplex preview (accepts asr=0/1) must reject this endpoint.
-            data.update(asr="omni-v1", voice=omni["voice"], execute=omni["execute"])
+            data.update(asr="omni-v1", pixel_coordinates=True, voice=omni["voice"], execute=omni["execute"])
             if omni.get("marks"):
                 data.update(marks=True)
             if omni.get("gallery"):

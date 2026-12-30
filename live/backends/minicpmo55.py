@@ -31,8 +31,9 @@ def bind(runtime, options, previous=None):
     return Session, RGBFrames(runtime)
 
 
-def payload(config):
-    system, tools = gui.prompt(config["execute"], config["voice"], point_tools=config.get("point_tools", False),
+def payload(config, size):
+    system, tools = gui.prompt(config["execute"], config["voice"], size=size,
+                               point_tools=config.get("point_tools", False),
                                marks=config.get("marks", False), only_marks=config.get("only_marks", False),
                                gallery=config.get("gallery", False), screen_text=config.get("screen_text", False))
     return protocol.init(system, tools, audio=config["voice"], slices=config["slices"], budget=config.get("budget"))
@@ -56,7 +57,7 @@ class Session(Duplex):
                 if str(error) != "label_missing":
                     raise
         image = protocol.jpeg(rgb)
-        async with asyncio.timeout(75), engine.connect(payload(options)) as ws:
+        async with asyncio.timeout(75), engine.connect(payload(options, (448, 448))) as ws:
             await ws.send_json(protocol.append("warm", protocol.SILENCE, image))
             started = False
             while True:
@@ -70,5 +71,5 @@ class Session(Duplex):
         print("O5 full duplex, local media and tool protocol ready", flush=True)
 
     async def stream(self):
-        async with self.engine.connect(payload(self.o)) as ws:
+        async with self.engine.connect(payload(self.o, self.frame_size)) as ws:
             await self.exchange(ws)

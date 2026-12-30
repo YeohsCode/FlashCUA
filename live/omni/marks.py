@@ -12,9 +12,6 @@ class Mark:
     w: int
     h: int
 
-    def point(self, width, height):
-        return (round(999*self.x/(width-1)), round(999*self.y/(height-1)))
-
 
 def candidates(rgb):
     """Find distinct visual regions. No templates, OCR, button names or app rules."""
@@ -123,7 +120,6 @@ def resolve(call, original, source, current, *, execute):
     box = (original.marks or {}).get(key)
     if box is None or (source.marks or {}).get(key) != box:
         raise ValueError("stale_mark")
-    w, h = original.size
     if source.size != original.size or current is None or current.size != original.size:
         raise ValueError("stale_mark")
     # A small menu can change without changing much of the whole desktop.
@@ -133,5 +129,4 @@ def resolve(call, original, source, current, *, execute):
     for view in (source, current):
         if not before.size or np.mean(np.abs(before - view.thumbnail[region]) > 24) > .025:
             raise ValueError("stale_mark")
-    x, y = box.point(w, h)
     return {"name": "click" if execute else "propose", "arguments": {"x": x, "y": y}}

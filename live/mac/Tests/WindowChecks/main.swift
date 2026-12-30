@@ -176,6 +176,28 @@ func checkLocalEndpoint() throws {
     try JSONSerialization.data(withJSONObject: caps).write(to: path)
     let endpoint = LocalEndpoint.read(path.path)
     precondition(endpoint?.omni == true && endpoint?.hasMicrophone == true && endpoint?.execute == false)
+    let v1 = endpoint!.omniHandshake(width: 1280, height: 736)
+    precondition(v1.units == (999, 999) && v1.control["omni"] as? Int == 1 && v1.control["frame_size"] == nil)
+    precondition(v1.control["voice"] as? Bool == true && v1.control["execute"] as? Bool == false)
+    var pixels = caps
+    pixels["pixel_coordinates"] = true
+    pixels["voice"] = false
+    pixels["execute"] = true
+    try JSONSerialization.data(withJSONObject: pixels).write(to: path)
+    let pixelEndpoint = LocalEndpoint.read(path.path)!
+    precondition(pixelEndpoint.pixelCoordinates == true)
+    for (width, height) in [(1280, 736), (2560, 1472), (736, 1280)] {
+        let v2 = pixelEndpoint.omniHandshake(width: width, height: height)
+        precondition(v2.units == (Double(width - 1), Double(height - 1)))
+        precondition(v2.control["omni"] as? Int == 2 && v2.control["frame_size"] as? [Int] == [width, height])
+        precondition(v2.control["voice"] as? Bool == false && v2.control["execute"] as? Bool == true)
+    }
+    pixels["pixel_coordinates"] = false
+    try JSONSerialization.data(withJSONObject: pixels).write(to: path)
+    precondition(LocalEndpoint.read(path.path)!.omniHandshake(width: 1280, height: 736).units == (999, 999))
+    pixels["pixel_coordinates"] = "true"
+    try JSONSerialization.data(withJSONObject: pixels).write(to: path)
+    precondition(LocalEndpoint.read(path.path) == nil)
     var labelled = caps
     labelled["marks"] = true
     try JSONSerialization.data(withJSONObject: labelled).write(to: path)
@@ -282,6 +304,7 @@ let monitor = CGRect(x: 0, y: 0, width: 2560, height: 1440)
 checkDesktopMapping(area: monitor, frame: (1280,736), units: (1279,735))
 checkDesktopMapping(area: monitor, frame: (1280,736), units: (999,999))
 checkDesktopMapping(area: monitor, frame: (2560,1472), units: (999,999))
+checkDesktopMapping(area: monitor, frame: (2560,1472), units: (2559,1471))
 checkDesktopMapping(area: CGRect(x: -1512,y: 43,width: 1512,height: 982),
                     frame: (1280,736), units: (999,999))
 
@@ -316,11 +339,10 @@ MainActor.assumeIsolated {
 print("Passed panel submit, correction, stop, re-submit and pause checks")
 
 
-func checkOmniCommand(_ program: String) -> Bool {
+func checkOmniCommand(_ program: String, units: (Double, Double) = (999, 999)) -> Bool {
     var reader = RilReader()
     let steps = reader.feed(Substring(program))
-    return DuplexCommand.valid(program, steps: steps) &&
-        steps.allSatisfy { WindowInput.problem($0, units: (999, 999)) == nil }
+    return DuplexCommand.valid(program, steps: steps, units: units)
 }
 for text in ["«click!1,999»", "«type!\"两行\\n正文\"»", "«drag!0,1,2,3»", "«scroll!-2,0,1»"] {
     precondition(checkOmniCommand(text))
@@ -329,6 +351,19 @@ for text in ["«click!0,1>double!1,2»", "«click!0,1000»", "«click!1,2(cmd)»
              "«type!\"\\n\"»", "«scroll!0,1,2»", "«move!4.5,3»", "«type!\"incomplete"] {
     precondition(!checkOmniCommand(text))
 }
+let pixelUnits: (Double, Double) = (1279, 735)
+for text in ["«click!1279,735»", "«double!1000,0»", "«right!0,735»", "«move!1279,0»",
+             "«drag!0,0,1279,735»", "«drag!1279,735,0,0»", "«scroll!-20,1279,735»"] {
+    precondition(checkOmniCommand(text, units: pixelUnits))
+}
+for text in ["«click!1280,0»", "«click!0,736»", "«click!-1,0»", "«drag!0,736,0,0»",
+             "«drag!0,0,1280,0»", "«drag!0,0,0,736»", "«scroll!1,1280,0»",
+             "«scroll!-1,0,736»", "«scroll!21,1279,735»", "«scroll!0,0,0»"] {
+    precondition(!checkOmniCommand(text, units: pixelUnits))
+}
+precondition(!checkOmniCommand("«click!1000,0»"))
+precondition(checkOmniCommand("«click!735,1279»", units: (735, 1279)))
+print("Passed O5 legacy and pixel-coordinate handshake and per-axis command checks")
 var speech = SpeechSequence()
 speech.reset(15)
 precondition(speech.accept(15, 0, samples: 480))

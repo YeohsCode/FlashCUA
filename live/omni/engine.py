@@ -86,23 +86,32 @@ class Engine:
             raise ValueError("Live requires duplex mode")
         if bool(payload.get("fc_duplex")) != self.fc:
             raise ValueError("incompatible O5 engine mode")
-        async with self.http.ws_connect("/backend", max_msg_size=8 << 20) as ws:
-            await ws.send_json({"type": "session.init", "payload": payload})
-            event = await ws.receive_json(timeout=60)
-            if event.get("type") != "session.created" or event.get("live_memory_media") != 1:
-                raise RuntimeError("session handshake failed")
-            if self.fc:
-                config = event["session_config"]
-                if (event.get("model_family") != "o5" or event.get("live_interrupt") != 1 or
-                        config["input_mode"] != payload["input_mode"] or
-                        config["unit_policy"]["unit_sec"] != 1 or
-                        config["generate_audio"] != payload["generate_audio"] or
-                        config["decoding_policy"] != "constrained_decoding"):
-                    raise RuntimeError("O5 capabilities missing")
-                policy = payload.get("config", {}).get("unit_policy", {})
-                if any(config["unit_policy"].get(k) != v for k, v in policy.items()):
-                    raise RuntimeError("O5 token budget not applied")
-            yield ws
+        # A closed socket can leave O5 draining its last inference unit. Only
+        # retry a refused allocation, before any session or input was accepted.
+        for delay in (0, .05, .1, .2, .4, .8):
+            if delay:
+                await asyncio.sleep(delay)
+            async with self.http.ws_connect("/backend", max_msg_size=8 << 20) as ws:
+                await ws.send_json({"type": "session.init", "payload": payload})
+                event = await ws.receive_json(timeout=60)
+                if event.get("type") == "session.closed" and event.get("reason") == "session_limit_reached":
+                    continue
+                if event.get("type") != "session.created" or event.get("live_memory_media") != 1:
+                    raise RuntimeError("session handshake failed")
+                if self.fc:
+                    config = event["session_config"]
+                    if (event.get("model_family") != "o5" or event.get("live_interrupt") != 1 or
+                            config["input_mode"] != payload["input_mode"] or
+                            config["unit_policy"]["unit_sec"] != 1 or
+                            config["generate_audio"] != payload["generate_audio"] or
+                            config["decoding_policy"] != "constrained_decoding"):
+                        raise RuntimeError("O5 capabilities missing")
+                    policy = payload.get("config", {}).get("unit_policy", {})
+                    if any(config["unit_policy"].get(k) != v for k, v in policy.items()):
+                        raise RuntimeError("O5 token budget not applied")
+                yield ws
+                return
+        raise RuntimeError("O5 session limit reached")
 
 
 @asynccontextmanager

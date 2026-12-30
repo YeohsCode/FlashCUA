@@ -10,11 +10,26 @@ struct LocalEndpoint: Decodable {
     var execute: Bool? = nil
     var marks: Bool? = nil
     var gallery: Bool? = nil
+    var pixelCoordinates: Bool? = nil
+    private enum CodingKeys: String, CodingKey {
+        case relay, key, asr, voice, execute, marks, gallery
+        case pixelCoordinates = "pixel_coordinates"
+    }
     var omni: Bool { asr == "omni-v1" }
     var hasMicrophone: Bool { asr == "1" || (omni && voice == true) }
     private var compatible: Bool {
         if omni { return voice != nil && execute != nil && (gallery != true || marks == true) }
-        return ["0", "1"].contains(asr) && voice == nil && execute == nil && marks == nil && gallery == nil
+        return ["0", "1"].contains(asr) && voice == nil && execute == nil && marks == nil &&
+            gallery == nil && pixelCoordinates == nil
+    }
+
+    /// Use the same frame for the handshake and the inclusive local input limits.
+    func omniHandshake(width: Int, height: Int) -> (units: (Double, Double), control: [String: Any]) {
+        let pixels = pixelCoordinates == true
+        var control: [String: Any] = ["omni": pixels ? 2 : 1, "execute": execute == true, "voice": voice == true]
+        if pixels { control["frame_size"] = [width, height] }
+        let units = pixels ? (Double(width - 1), Double(height - 1)) : (999.0, 999.0)
+        return (units, control)
     }
 
     /// A missing or mistyped --window must never silently enable the desktop.
