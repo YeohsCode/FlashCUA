@@ -329,6 +329,15 @@ class PlannerTests(unittest.IsolatedAsyncioTestCase):
             instr = _executor_instruction("Copy table", [], ["Copy table"], 0)
             self.assertNotIn("Platform is macOS", instr)
 
+    def test_planner_prompts_prevent_fabrication_and_repeat_clicks(self):
+        from backends.mlx_planner import _planner_prompt_plan, _planner_prompt_verify
+        plan_p = _planner_prompt_plan("收集上海过去一年的平均气温")
+        self.assertIn("Never fabricate", plan_p)
+        verify_p = _planner_prompt_verify(
+            "Make chart", ["Dismiss banner"], 0, "repeated_same_action", ["click!975,208"]
+        )
+        self.assertIn("different control or keyboard shortcut", verify_p)
+
 
 if __name__ == "__main__":
     unittest.main()
