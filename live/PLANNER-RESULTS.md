@@ -23,6 +23,10 @@
 | R13 | `5ea3567` 场景 B（只读 AX 辅助 + 防编造 + 重复点击避让，用户手动叫停） | ~7 min（中断） | — | — | — | — | — | 物理护栏拦截误入 `com.google.antigravity`；Chrome 触发 `4` 次 `AX hints attached: 25 controls`；`ctrl=0, cmd=27`；遇到 Google CAPTCHA 主动改用百度；暴露 `keydown!Return` 无超时连发及中英混排 `ax`/`tis_ascii` 交替覆写（已在后续 Codex 后台隔离路线修复） |
 | BG | 后台窗口隔离自检（`Live bg-check`：`postToPid` + `WindowBinding` + `Overlay` 独立虚拟光标） | ~5s | — | — | — | — | — | **`focusUnchanged=true`**、**`mouseMovedPx=0.00`**、**`inputSourceUnchanged=true`**、后台中英混排 `text=上海2024年平均气温 test` 100% 精确输入；默认拒绝全局 `--hid` |
 | BG2 | 双后台窗口动态热切换（`Hands.rebind` + `bind_window` + `Overlay` 跟随） | ~6s | — | — | — | — | — | 两个后台窗口（`74073`→`74074`、`74117`→`74118`）**`switched=true`**、双窗均完整收到 `上海2024年平均气温 test`、**`focusUnchanged=true`**、**`inputSourceUnchanged=true`**（用户在测试期间自由移动鼠标未受干扰） |
+| R14 | `7da5fb6` 后台 Chrome（`--window 4072`，首次真实多应用启动） | ~2 min（定位修复） | — | — | — | — | — | `BIND_WINDOW -> com.google.chrome` 成功，前台焦点自由切换零干扰；暴露服务端护栏仍按前台应用校验误杀了发往后台 Chrome 的 `cmd+l`/`type!`（已修复于 `c3099ab`） |
+| R15 | `c3099ab` 后台 Chrome（护栏/AX 改为绑定窗口作用域） | ~2 min（定位修复） | 3（可见） | — | — | — | — | **零 `GUARD blocked` 误杀**，前台 `com.openai.codex:80876` 与 `SCIM.ITABC` 零变化；暴露 `Live run` 漏接 `eyes.onBlind` 自动重捕 |
+| R16 | 后台 Chrome + `eyes.onBlind` 自动重捕 | 5 min | 64 | 5 / 412 | 3.24s / 8.22s | 3.36s / 8.39s | `shrunk=1` | **`FRONT_BEFORE=FRONT_AFTER=com.openai.codex:80876`**、**`4/4` 后台 `AX hints: 25 controls`**、**`4/4 json=ok`**；暴露 `WindowInput` 一刀切拒绝了 `key!`/`type!`（`32` 次报错） |
+| R17 | 后台 Chrome + `allowKeys` 放行安全快捷键与 `type!` | 5 min | 65（`delivered=2`） | 5 / 446 | 2.98s / 6.16s | 3.17s / 6.39s | `shrunk=1` | **`pointer navigation` 错误归零**、**`6/6 json=ok`**、`4/4` 后台 `AX hints: 25 controls`、拦截孤立 `keydown!ctrl,l` 与泄漏标签；第 `2` 步 `key!cmd,l` 后 Chrome 变为前台致 `inBackground` 护栏静默拒收后续 `63` 步（已在 `Session.swift` 补齐 `refused` 客户端日志记录） |
 
 ## 二、已确认并修复的通用问题
 
@@ -40,6 +44,10 @@
 12. **防凭记忆编造数据与重复点击避让**：R12 暴露 Planner 在需要收集外部数据时直接内联了记忆中的月均气温数值，以及遇到 Excel 横幅弹窗时 6 次早停仍回到相同坐标 `975,208`；已在 `mlx_planner.py` 中补充通用约束（外部数据必须查证真实来源；重复无变化时改用不同控件或键盘操作）。
 13. **Codex 路线后台隔离与独立虚拟光标**：复用 `WindowBinding.swift`（`postToPid` + `windowNumber` + `CGEventSetWindowLocation` + `localKeyState`），在 `App.swift` 与 `main.swift` 的 `--window` 后台模式中默认挂载 `Overlay.shared` 独立虚拟光标（`.nonactivatingPanel` + `ignoresMouseEvents = true`）；CLI `run` 默认拒绝全局 `--hid`（需显式 `--allow-global-hid`）。
 14. **按键无限连发与混排覆写修复**：`Hands.swift` 的 `autorepeat()` 新增 `1.2s` 最大按住超时自动释放安全阀，`mlx_planner.py` 拦截孤立非修饰键 `keydown!`；`pid != nil` 后台模式下严禁调用 `TISSelectInputSource` 切全局输入源，统一用私有事件源 `postToPid` 投递中英混排文本（后台自检 `text=上海2024年平均气温 test` 完整精确、`focusUnchanged=true`、`mouseMovedPx=0.00`、`inputSourceUnchanged=true`）。
+15. **后台绑定护栏/AX 作用域、自动重捕与 `allowKeys`**：
+    - `mlx_planner.py` 接收客户端 `bound_window`/`bound_ok` 确认后，护栏校验与 `Live ax --app <bundleID>` 均仅面向后台绑定目标本身，不再受用户前台 Codex/Antigravity 窗口影响（R16 全程 5 分钟 `FRONT_BEFORE=FRONT_AFTER=com.openai.codex:80876`、`4/4` 次直读后台 Chrome `25` 个控件）；
+    - `main.swift` 补齐 `eyes.onBlind` 自动重捕、`--window` 大小写不敏感匹配已运行进程、以及 `Session.swift` 记录 `refused` 拒收原因；
+    - `Hands.swift` 新增 `allowKeys` 在 `--window` 后台模式放行安全单次快捷键与 `type!`（保留越界校验并继续拦截 `cmd+q/tab/space/h/m` 与孤立 `keydown!`）。
 
 ## 三、待解决问题（诚实边界）
 

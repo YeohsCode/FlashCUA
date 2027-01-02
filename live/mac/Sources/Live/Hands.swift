@@ -10,6 +10,8 @@ final class Hands {
     var window: (() -> WindowBinding?)?
     var canPost: (() -> Bool)?
     let pointerOnly: Bool
+    /// 后台绑定模式（postToPid）下是否放行安全的单次快捷键与 type 事件（仍拦截退出/切焦点/孤立 keydown!）。
+    var allowKeys = false
     var allowedApps: Set<String>?
     var protectedWindows = Set<CGWindowID>()
     private var target: WindowBinding?
@@ -230,7 +232,32 @@ final class Hands {
     }
     /// What is wrong with a step, in words for the model; nil if it can be carried out. A step with an error is not carried out at all.
     func problem(_ s: Step) -> String? {
-        Self.problem(s) ?? (pointerOnly ? WindowInput.problem(s, units: units) : nil)
+        if let base = Self.problem(s) { return base }
+        if pointerOnly && !allowKeys { return WindowInput.problem(s, units: units) }
+        if pointerOnly && allowKeys {
+            if case .event(let name, let args, _) = s {
+                if name == "key" {
+                    let norm = Set(args.map { $0.lowercased() })
+                    if (norm.contains("cmd") || norm.contains("command")) &&
+                        !norm.isDisjoint(with: ["q", "tab", "space", "h", "m"]) {
+                        return "Global app-control shortcuts are disabled in background window mode"
+                    }
+                } else if name == "keydown" {
+                    let mods: Set<String> = ["cmd", "command", "ctrl", "control", "alt", "option", "shift", "fn", "super", "meta", "win"]
+                    if args.contains(where: { !mods.contains($0.lowercased()) }) {
+                        return "Use key! instead of standalone keydown!"
+                    }
+                } else if ["click", "right", "middle", "double", "triple", "move", "drag", "scroll"].contains(name) {
+                    let coords = name == "scroll" ? args.dropFirst() : args[...]
+                    for (i, v) in coords.enumerated() {
+                        guard let n = Double(v), n.isFinite, n >= 0, n <= (i % 2 == 0 ? units.0 : units.1) else {
+                            return "Target outside the captured image"
+                        }
+                    }
+                }
+            }
+        }
+        return nil
     }
     static func problem(_ s: Step) -> String? {
         if case .bad(let t) = s { return "\(t) is not a RIL event" }

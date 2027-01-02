@@ -160,6 +160,7 @@ case "run":                                                   // a session witho
     RunLoop.main.run(until: Date().addingTimeInterval(0.3))
     eyes.truth = opt("truth"); eyes.exactOnly = args.contains("--exact")
     let hands = Hands(area: { eyes.area }, pid: pid, dry: args.contains("--dry"), pointerOnly: pid != nil)
+    hands.allowKeys = pid != nil && !args.contains("--dry")
     if let targetApp {
         hands.window = { [eyes] in eyes.window }
         hands.canPost = { !targetApp.isTerminated && WindowBinding.inBackground(targetApp.processIdentifier) }
@@ -177,6 +178,52 @@ case "run":                                                   // a session witho
     print(String(format: "connected in %.0f ms, round trip %.1f ms", Clock.ms() - t0, s.rtt)); s.onClosed = { print("closed") }
     let early = args.contains("--until-done"); s.onAction = { n, text, fin in if fin { if early, text.contains("done!") { finished = finished ?? Clock.ms() } else { finished = nil }; print(String(format: "%7.0f  %d %@", Clock.ms() - t0, n, text)) } }
     if !useGlobalHID && !args.contains("--dry") {
+        nonisolated(unsafe) var currentApp = targetApp
+        nonisolated(unsafe) var rebinding = false
+        @MainActor func rebindTo(_ app: NSRunningApplication, notify: Bool) async {
+            guard !rebinding, !app.isTerminated else { return }
+            rebinding = true
+            defer { rebinding = false }
+            let actual = app.bundleIdentifier?.lowercased() ?? ""
+            guard !blockedPrefixes.contains(where: { actual.hasPrefix($0) }) else {
+                if notify { s.ctrl(["bound_window": actual, "bound_ok": false, "reason": "protected"]) }
+                return
+            }
+            do {
+                hands.drop(keepEditing: true)
+                eyes.stop()
+                try await eyes.start(window: app.processIdentifier)
+                currentApp = app
+                hands.rebind(pid: app.processIdentifier,
+                             window: { [eyes] in eyes.window },
+                             canPost: { !app.isTerminated && WindowBinding.inBackground(app.processIdentifier) })
+                s.resetWindowFrames()
+                if !args.contains("--no-overlay") && eyes.area.width > 1 {
+                    Overlay.shared.cover(eyes.area)
+                    Overlay.shared.working(true)
+                }
+                if notify {
+                    print("bound window \(actual) pid=\(app.processIdentifier)")
+                    s.ctrl(["bound_window": actual, "bound_ok": true])
+                } else {
+                    print("recaptured window \(actual) pid=\(app.processIdentifier)")
+                }
+            } catch {
+                if notify {
+                    print("bind failed \(actual): \(error)")
+                    s.ctrl(["bound_window": actual, "bound_ok": false, "reason": "capture_failed"])
+                } else {
+                    print("recapture failed \(actual): \(error)")
+                }
+            }
+        }
+        eyes.onBlind = {
+            Task { @MainActor in
+                guard let app = currentApp, !app.isTerminated else { return }
+                try? await Task.sleep(for: .milliseconds(160))
+                await rebindTo(app, notify: false)
+            }
+        }
         s.onBindWindow = { bid in
             let lower = bid.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
             if lower.isEmpty || blockedPrefixes.contains(where: { lower.hasPrefix($0) }) {
@@ -188,29 +235,7 @@ case "run":                                                   // a session witho
                     s.ctrl(["bound_window": lower, "bound_ok": false, "reason": "not_found"])
                     return
                 }
-                let actual = app.bundleIdentifier?.lowercased() ?? ""
-                guard !blockedPrefixes.contains(where: { actual.hasPrefix($0) }) else {
-                    s.ctrl(["bound_window": lower, "bound_ok": false, "reason": "protected"])
-                    return
-                }
-                do {
-                    hands.drop(keepEditing: false)
-                    eyes.stop()
-                    try await eyes.start(window: app.processIdentifier)
-                    hands.rebind(pid: app.processIdentifier,
-                                 window: { [eyes] in eyes.window },
-                                 canPost: { !app.isTerminated && WindowBinding.inBackground(app.processIdentifier) })
-                    s.resetWindowFrames()
-                    if !args.contains("--no-overlay") && eyes.area.width > 1 {
-                        Overlay.shared.cover(eyes.area)
-                        Overlay.shared.working(true)
-                    }
-                    print("bound window \(actual) pid=\(app.processIdentifier)")
-                    s.ctrl(["bound_window": actual, "bound_ok": true])
-                } catch {
-                    print("bind failed \(lower): \(error)")
-                    s.ctrl(["bound_window": lower, "bound_ok": false, "reason": "capture_failed"])
-                }
+                await rebindTo(app, notify: true)
             }
         }
     }

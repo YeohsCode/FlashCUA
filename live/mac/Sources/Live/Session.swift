@@ -260,8 +260,9 @@ final class Session {
                         guard self.hands.pointerOnly else { return }
                         let blocked = self.hands.blockedByPolicy
                         if blocked { self.interrupt(stop: true) }
-                        self.ctrl(["error": blocked ? "protected target" : "capture changed or action interrupted",
-                                   "act": Int(n), "did": Int(n), "done": Clock.ms()])
+                        let reason = blocked ? "protected target" : "capture changed or target left background"
+                        self.ctrl(["error": reason, "act": Int(n), "did": Int(n), "done": Clock.ms()])
+                        self.note(["error": reason, "of": Int(n)])
                         if blocked { self.onBlocked?() }
                     }) { done in
                         self.ctrl(["did": Int(n), "got": t, "done": done])
