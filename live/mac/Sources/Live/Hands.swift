@@ -330,7 +330,9 @@ final class Hands {
         var settable = DarwinBoolean(false)
         guard AXUIElementIsAttributeSettable(focused, kAXSelectedTextAttribute as CFString, &settable) == .success,
               settable.boolValue else { return false }
-        return AXUIElementSetAttributeValue(focused, kAXSelectedTextAttribute as CFString, text as CFString) == .success
+        let ok = AXUIElementSetAttributeValue(focused, kAXSelectedTextAttribute as CFString, text as CFString) == .success
+        if ok { FileHandle.standardError.write(Data("type path=ax\n".utf8)) }
+        return ok
     }
     /// 临时将系统输入源切换到 ASCII 键盘（如 ABC），避免激活中的中文拼音输入法
     /// （如 SCIM.ITABC）把 CGEvent virtualKey 0 (A) 吞掉或转成拼音；执行完立即切回原输入源。
@@ -350,10 +352,15 @@ final class Hands {
                 kTISPropertyInputSourceIsSelectCapable as String: true,
             ] as CFDictionary
             guard let list = TISCreateInputSourceList(filter, false)?.takeRetainedValue() as? [TISInputSource],
-                  let target = list.first else { return }
+                  let target = list.first(where: { src in
+                      guard let raw = TISGetInputSourceProperty(src, kTISPropertyInputSourceID) else { return false }
+                      let id = Unmanaged<CFString>.fromOpaque(raw).takeUnretainedValue() as String
+                      return id == "com.apple.keylayout.ABC" || id == "com.apple.keylayout.US"
+                  }) ?? list.first else { return }
             original = current
             if TISSelectInputSource(target) == noErr {
                 switched = true
+                FileHandle.standardError.write(Data("type path=tis_ascii\n".utf8))
             }
         }
         func restore() {

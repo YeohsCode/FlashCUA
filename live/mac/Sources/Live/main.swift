@@ -120,7 +120,7 @@ case "run":                                                   // a session witho
     }
     if let x = opt("lose"), let at = Double(x) { DispatchQueue.global().asyncAfter(deadline: .now() + at) { s.loseNext = true } }
     if let x = opt("also"), let k = x.firstIndex(of: ":"), let at = Double(x[..<k]) { let w = String(x[x.index(after: k)...]); DispatchQueue.global().asyncAfter(deadline: .now() + at) { s.say(w) } }
-    let over = Clock.ms() + num("seconds", 15) * 1e3; while Clock.ms() < over { usleep(20_000); if let d = finished, Clock.ms() - d > 1500 { break } }; s.stop(); usleep(300_000); if let f = opt("log") { save([["offset": s.offset, "rtt": s.bestRtt]] + s.snapshot(), f) }; s.close(); eyes.stop()
+    let over = Clock.ms() + num("seconds", 15) * 1e3; while Clock.ms() < over { RunLoop.main.run(until: Date().addingTimeInterval(0.02)); if let d = finished, Clock.ms() - d > 1500 { break } }; s.stop(); RunLoop.main.run(until: Date().addingTimeInterval(0.3)); if let f = opt("log") { save([["offset": s.offset, "rtt": s.bestRtt]] + s.snapshot(), f) }; s.close(); eyes.stop()
 
 case "hear":                                                  // speech alone:  live hear [--file x.wav] [--seconds 10] [--limit 200] [--trace]
     let ears = Ears(); ears.limit = num("limit", 200); ears.trace = args.contains("--trace"); ears.onSentence = { t, last, end in print(String(format: "SENTENCE, %.0f ms after the last sound: %@", end - last, t)) }
