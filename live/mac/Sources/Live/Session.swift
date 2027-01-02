@@ -59,7 +59,15 @@ final class Session {
     var onVoiceError: (() -> Void)?
     var onBlocked: (() -> Void)?
     var onFocusLost: (() -> Void)?
+    var onBindWindow: ((String) -> Void)?
     private var desktopFocus = DesktopFocus()
+
+    func resetWindowFrames() {
+        lock.withLock {
+            windowFrames.interrupt(stop: true)
+            desktopFrames.removeAll()
+        }
+    }
 
     /// Listen for app changes and independently recheck on every frame and
     /// immediately before delivery. Never disclose app identity to inference.
@@ -203,6 +211,7 @@ final class Session {
                 // Omni input limits are pinned locally, even if a later message supplies units.
                 else if omni == nil, let u = o["units"] as? [Double], u.count == 2 { hands.units = (u[0], u[1]) }
                 else if o["resync"] != nil { note(["resync": t]); eyes.forget() }
+                else if let target = o["bind_window"] as? String { onBindWindow?(target) }
                 else if o["stuck"] != nil { if hands.pointerOnly || hands.pid != nil { interrupt(stop: true) }; note(["stuck": t]); onStuck?(o["token_limit"] as? Int, o["omni_stop"] as? String) }
                 else if let turn = o["turn"] as? [String: Any] { note(["turn": turn]); onTurn?(turn) } else { note(o) }
             }

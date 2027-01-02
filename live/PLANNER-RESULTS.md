@@ -22,6 +22,7 @@
 | R12 | `cfcc6f5` 场景 B 复测（macOS `cmd` 快捷键平台提示词） | 10 min | 132 | 10 / 1,291 | **2.82s** / 6.26s | **3.03s** / 6.47s | `shrunk=1` | **`16/16 json=ok`**（中位 7.63s），**`ctrl=0, cmd=9`**，`txt=2 / tis_ascii=2`（1:1），`oob=0`，连续 3 次 `REPLAN (kept 2 done)`；卡在 Excel `Open recovered workbooks?` 横幅重复点击 `975,208`（`early_verify` 6 次） |
 | R13 | `5ea3567` 场景 B（只读 AX 辅助 + 防编造 + 重复点击避让，用户手动叫停） | ~7 min（中断） | — | — | — | — | — | 物理护栏拦截误入 `com.google.antigravity`；Chrome 触发 `4` 次 `AX hints attached: 25 controls`；`ctrl=0, cmd=27`；遇到 Google CAPTCHA 主动改用百度；暴露 `keydown!Return` 无超时连发及中英混排 `ax`/`tis_ascii` 交替覆写（已在后续 Codex 后台隔离路线修复） |
 | BG | 后台窗口隔离自检（`Live bg-check`：`postToPid` + `WindowBinding` + `Overlay` 独立虚拟光标） | ~5s | — | — | — | — | — | **`focusUnchanged=true`**、**`mouseMovedPx=0.00`**、**`inputSourceUnchanged=true`**、后台中英混排 `text=上海2024年平均气温 test` 100% 精确输入；默认拒绝全局 `--hid` |
+| BG2 | 双后台窗口动态热切换（`Hands.rebind` + `bind_window` + `Overlay` 跟随） | ~6s | — | — | — | — | — | 两个后台窗口（`74073`→`74074`、`74117`→`74118`）**`switched=true`**、双窗均完整收到 `上海2024年平均气温 test`、**`focusUnchanged=true`**、**`inputSourceUnchanged=true`**（用户在测试期间自由移动鼠标未受干扰） |
 
 ## 二、已确认并修复的通用问题
 

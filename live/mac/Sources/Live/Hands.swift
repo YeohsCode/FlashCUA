@@ -5,7 +5,8 @@ import Carbon.HIToolbox
 final class Hands {
     let area: () -> CGRect                    // what the picture shows, in global points
     var units = (999.0, 999.0)                // the largest X and Y; the server says which
-    let pid: pid_t?                           // only to this process, without moving the real pointer (tests); nil: the whole machine
+    private var _pid: pid_t?                  // 仅指向目标进程，不移动真实鼠标；受 lock 保护以支持后台多应用热切换
+    var pid: pid_t? { lock.withLock { _pid } }
     var window: (() -> WindowBinding?)?
     var canPost: (() -> Bool)?
     let pointerOnly: Bool
@@ -71,11 +72,28 @@ final class Hands {
     private var userAt: CGPoint?, steps = 0
     private static let pointing: Set<String> = ["click", "right", "middle", "double", "triple", "move", "mousedown", "drag", "scroll"], restoring: Set<String> = ["click", "right", "middle", "double", "triple", "drag", "scroll"]
     init(area: @escaping () -> CGRect, pid: pid_t? = nil, dry: Bool = false, pointerOnly: Bool = false) {
-        self.area = area; self.pid = pid; self.dry = dry; self.pointerOnly = pointerOnly
+        self.area = area; self._pid = pid; self.dry = dry; self.pointerOnly = pointerOnly
         src = dry ? nil : CGEventSource(stateID: .hidSystemState)
         unicodeSrc = dry ? nil : CGEventSource(stateID: .privateState)
         at = pid == nil && !dry ? CGEvent(source: nil)?.location ?? .zero : .zero
         src?.localEventsSuppressionInterval = 0
+    }
+
+    /// 后台窗口热切换：安全释放旧窗口按住状态后切换目标 PID/WindowBinding，不动物理鼠标与全局焦点。
+    func rebind(pid newPid: pid_t?, window newWindow: (() -> WindowBinding?)?, canPost newCanPost: (() -> Bool)?) {
+        lock.withLock {
+            epoch += 1
+            _pid = newPid
+        }
+        q.async {
+            self.letGo()
+            self.pressedSurface = nil
+            self.endEditing()
+            self.window = newWindow
+            self.canPost = newCanPost
+            self.blockedByPolicy = false
+            self.rejected = false
+        }
     }
 
     /// Drops everything that has not been carried out yet.

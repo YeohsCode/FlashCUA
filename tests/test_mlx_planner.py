@@ -26,6 +26,7 @@ mlx = backends.load("mlx")
 class RecordingLink:
     def __init__(self):
         self.actions = []
+        self.controls = []
 
     def recv(self, ms):
         time.sleep(.01)
@@ -33,6 +34,8 @@ class RecordingLink:
     def send(self, kind, body):
         if kind == wire.TOKENS:
             self.actions.extend(wire.parse_tokens(body))
+        elif kind == wire.LOG:
+            self.controls.append(json.loads(body))
 
     def rtt(self):
         return 0.1
@@ -395,6 +398,36 @@ class PlannerTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(called, [])
         finally:
             s2.closed = True
+
+    async def test_dynamic_bind_window_switches_apps_and_blocks_protected(self):
+        planner_replies = [
+            json.dumps({"steps": [
+                {"step": "Search data", "app": "com.google.chrome"},
+                {"step": "Build chart", "app": "com.microsoft.excel"},
+                {"step": "Bad step", "app": "ai.opencode.desktop"},
+            ]}),
+            json.dumps({"status": "continue", "note": "data found"}),
+            json.dumps({"status": "continue", "note": "chart done"}),
+        ]
+        executor_replies = ["done!»", "done!»"]
+        engine = FakeEngine(self.worker, planner_replies, executor_replies)
+        link = RecordingLink()
+        cls, frames = mlx.bind(engine, {"planner": True})
+        s = cls(engine, link, frames, {"planner": True, "small": []})
+        try:
+            f1 = session.Frame(1, 100, 64, 32, 0, "f1", (), 200, view=1, raw=bytes(6144))
+            f2 = session.Frame(2, 200, 64, 32, 0, "f2", (), 300, view=2, raw=bytes(6144))
+            s.latest = f1
+            s._say(0, 0, "Collect data and chart")
+            await s.turn(f1)
+            self.assertEqual([c.get("bind_window") for c in link.controls if "bind_window" in c], ["com.google.chrome", "com.microsoft.excel"])
+            s.latest = f2
+            await s.turn(f2)
+            # Protected app ai.opencode.desktop must be blocked from bind_window.
+            self.assertEqual([c.get("bind_window") for c in link.controls if "bind_window" in c], ["com.google.chrome", "com.microsoft.excel"])
+            self.assertEqual(sum(r.get("guard_blocked", 0) for r in s.log), 1)
+        finally:
+            s.closed = True
 
 
 if __name__ == "__main__":

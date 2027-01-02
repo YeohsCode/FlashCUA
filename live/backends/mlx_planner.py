@@ -37,6 +37,7 @@ EARLY_VERIFY_OOB = 3
 DEFAULT_BLOCKED_PREFIXES = (
     "com.openai.",
     "com.google.antigravity",
+    "ai.opencode.",
     "com.todesktop.230313mzl4w4u92",  # Cursor
     "com.microsoft.vscode",
     "dev.zed.zed",
@@ -160,6 +161,25 @@ def _out_of_bounds_point(program, units):
     return None
 
 
+def _parse_plan_steps(raw_steps):
+    """Accept either plain step strings or {"step": "...", "app": "bundle.id"} dicts."""
+    steps = []
+    apps = []
+    for item in (raw_steps or []):
+        if isinstance(item, str) and item.strip():
+            steps.append(item.strip())
+            apps.append("")
+        elif isinstance(item, dict):
+            text = str(item.get("step", "")).strip()
+            app = str(item.get("app", "")).strip().lower()
+            if text:
+                steps.append(text)
+                apps.append(app)
+        if len(steps) >= MAX_STEPS:
+            break
+    return steps, apps
+
+
 def _planner_prompt_plan(goal):
     return (
         "You are a desktop GUI planner. Look at the current screenshot and break the "
@@ -168,6 +188,10 @@ def _planner_prompt_plan(goal):
         "- Preserve the user's language for any content to be created on screen.\n"
         "- Use normal desktop GUI apps appropriate for the user's goal (and respect "
         "any specific app named by the user).\n"
+        "- Optionally include each step's macOS bundle ID so the client can bind that "
+        "app's window in the background without stealing focus: "
+        "{\"steps\": [{\"step\": \"...\", \"app\": \"com.example.app\"}]}. "
+        "Leave \"app\" empty if unsure.\n"
         "- NEVER delegate, type into, or send the task to any AI assistant, chat app, "
         "IDE, code editor, or coding agent.\n"
         "- Never open Terminal, shells, or run scripts.\n"
@@ -180,7 +204,8 @@ def _planner_prompt_plan(goal):
         "- NEVER attempt to solve, drag, click through, or bypass any CAPTCHA, slider, "
         "or human-verification challenge; if encountered, switch to another site/source.\n"
         "- Keep your internal reasoning very brief (at most 3 short sentences).\n"
-        "- Return ONLY valid JSON: {\"steps\": [\"step 1\", \"step 2\", ...]}\n\n"
+        "- Return ONLY valid JSON: {\"steps\": [\"step 1\", \"step 2\", ...]} "
+        "or {\"steps\": [{\"step\": \"step 1\", \"app\": \"bundle.id\"}]}\n\n"
         f"User goal: {goal}"
     )
 
@@ -337,6 +362,8 @@ class PlannerSession(mlx.Session):
         self.planner_prefixes = {}
         self.goal = ""
         self.steps = []
+        self.step_apps = []
+        self._bound_app = ""
         self.step_index = 0
         self.completed_steps = []
         self.step_tip = ""
@@ -367,6 +394,7 @@ class PlannerSession(mlx.Session):
         if cleaned:
             self.goal = cleaned
             self.steps = []
+            self.step_apps = []
             self.step_index = 0
             self.completed_steps = []
             self.step_tip = ""
@@ -544,6 +572,22 @@ class PlannerSession(mlx.Session):
         self.needs_plan = False
         print(f"[planner] FINAL {kind}: {note}", flush=True)
 
+    def _maybe_bind_window(self, index=None):
+        """Request background WindowBinding switch when the active step specifies an allowed app."""
+        idx = self.step_index if index is None else index
+        if not (0 <= idx < len(self.step_apps)):
+            return
+        app = self.step_apps[idx]
+        if not app or app == self._bound_app:
+            return
+        if any(app.startswith(p) for p in self._blocked_prefixes):
+            self.log.append(dict(guard_blocked=1, at=session.now()))
+            print(f"[planner] GUARD blocked bind_window to protected app {app}", flush=True)
+            return
+        self._bound_app = app
+        self._real_link.send(wire.LOG, wire.ctrl(bind_window=app))
+        print(f"[planner] BIND_WINDOW -> {app} (step {idx + 1}/{len(self.steps)})", flush=True)
+
     async def _replan_from_progress(self, frame, reason):
         """Replan remaining work from the current screenshot while keeping completed steps."""
         prompt = (
@@ -556,28 +600,32 @@ class PlannerSession(mlx.Session):
         )
         data = await self._ask_planner(frame, prompt)
         raw_steps = data.get("steps") if isinstance(data, dict) else None
-        cleaned = [s.strip() for s in (raw_steps or []) if isinstance(s, str) and s.strip()][:MAX_STEPS]
+        cleaned, cleaned_apps = _parse_plan_steps(raw_steps)
         if not cleaned:
             await self._plan_initial(frame)
             return
         self.steps = self.completed_steps + cleaned
+        self.step_apps = (self.step_apps[:len(self.completed_steps)] + [""] * max(0, len(self.completed_steps) - len(self.step_apps))) + cleaned_apps
         self.step_index = len(self.completed_steps)
         self.step_tip = reason
         self._reset_executor_context()
+        self._maybe_bind_window()
         print(f"[planner] REPLAN (kept {len(self.completed_steps)} done) -> {cleaned}", flush=True)
 
     async def _plan_initial(self, frame):
         data = await self._ask_planner(frame, _planner_prompt_plan(self.goal))
         raw_steps = data.get("steps") if isinstance(data, dict) else None
-        steps = [s.strip() for s in (raw_steps or []) if isinstance(s, str) and s.strip()][:MAX_STEPS]
+        steps, apps = _parse_plan_steps(raw_steps)
         if not steps:
-            steps = [self.goal]
+            steps, apps = [self.goal], [""]
         self.steps = steps
+        self.step_apps = apps
         self.step_index = 0
         self.completed_steps = []
         self.step_tip = ""
         self.needs_plan = False
         self._reset_executor_context()
+        self._maybe_bind_window()
         print(f"[planner] PLAN ({len(steps)} steps): {steps}", flush=True)
 
     async def _verify_step(self, frame, exit_reason):
@@ -623,20 +671,24 @@ class PlannerSession(mlx.Session):
                 await self._plan_initial(frame)
             else:
                 self._reset_executor_context()
+                self._maybe_bind_window()
         elif status == "replan":
             if self.replans >= self.max_replans:
                 self._emit_final(frame, "fail", note or "Max replans reached.")
                 return
             self.replans += 1
-            cleaned = [s.strip() for s in next_steps if isinstance(s, str) and s.strip()][:MAX_STEPS]
+            cleaned, cleaned_apps = _parse_plan_steps(next_steps)
             if cleaned:
                 if exit_reason == "done" and self.step_index < len(self.steps):
                     self.completed_steps.append(self.steps[self.step_index])
+                kept_apps = self.step_apps[:len(self.completed_steps)] + [""] * max(0, len(self.completed_steps) - len(self.step_apps))
                 self.steps = self.completed_steps + cleaned
+                self.step_apps = kept_apps + cleaned_apps
                 self.step_index = len(self.completed_steps)
             self.step_retries = 0
             self.step_tip = note
             self._reset_executor_context()
+            self._maybe_bind_window()
             print(f"[planner] REPLAN -> {self.steps[self.step_index:]}", flush=True)
         else:  # retry (or malformed JSON fallback)
             self.step_retries += 1

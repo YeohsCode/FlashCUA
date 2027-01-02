@@ -118,7 +118,7 @@ case "run":                                                   // a session witho
     if useGlobalHID && !args.contains("--allow-global-hid") {
         fail("Refusing global --hid without --allow-global-hid. Use --window <PID|bundleID> to avoid stealing focus or mouse.")
     }
-    let blockedPrefixes = ["com.openai.", "com.google.antigravity", "com.todesktop.230313mzl4w4u92", "com.microsoft.vscode", "dev.zed.zed", "com.apple.dt.xcode", "com.jetbrains.", "com.apple.terminal", "com.googlecode.iterm2", "dev.warp.warp", "com.mitchellh.ghostty", "com.apple.scripteditor2", "com.apple.systempreferences", "com.apple.keychainaccess"]
+    let blockedPrefixes = ["com.openai.", "com.google.antigravity", "ai.opencode.", "com.todesktop.230313mzl4w4u92", "com.microsoft.vscode", "dev.zed.zed", "com.apple.dt.xcode", "com.jetbrains.", "com.apple.terminal", "com.googlecode.iterm2", "dev.warp.warp", "com.mitchellh.ghostty", "com.apple.scripteditor2", "com.apple.systempreferences", "com.apple.keychainaccess"]
     var targetApp: NSRunningApplication?
     if let targetArg = opt("window") {
         var resolved: NSRunningApplication?
@@ -165,6 +165,44 @@ case "run":                                                   // a session witho
     guard let s = Session(relay: relay, eyes: eyes, hands: hands) else { fail("could not connect") }
     print(String(format: "connected in %.0f ms, round trip %.1f ms", Clock.ms() - t0, s.rtt)); s.onClosed = { print("closed") }
     let early = args.contains("--until-done"); s.onAction = { n, text, fin in if fin { if early, text.contains("done!") { finished = finished ?? Clock.ms() } else { finished = nil }; print(String(format: "%7.0f  %d %@", Clock.ms() - t0, n, text)) } }
+    if !useGlobalHID && !args.contains("--dry") {
+        s.onBindWindow = { bid in
+            let lower = bid.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            if lower.isEmpty || blockedPrefixes.contains(where: { lower.hasPrefix($0) }) {
+                s.ctrl(["bound_window": lower, "bound_ok": false, "reason": "protected_or_empty"])
+                return
+            }
+            Task { @MainActor in
+                guard let app = await WindowBinding.resolve(lower), !app.isTerminated else {
+                    s.ctrl(["bound_window": lower, "bound_ok": false, "reason": "not_found"])
+                    return
+                }
+                let actual = app.bundleIdentifier?.lowercased() ?? ""
+                guard !blockedPrefixes.contains(where: { actual.hasPrefix($0) }) else {
+                    s.ctrl(["bound_window": lower, "bound_ok": false, "reason": "protected"])
+                    return
+                }
+                do {
+                    hands.drop(keepEditing: false)
+                    eyes.stop()
+                    try await eyes.start(window: app.processIdentifier)
+                    hands.rebind(pid: app.processIdentifier,
+                                 window: { [eyes] in eyes.window },
+                                 canPost: { !app.isTerminated && WindowBinding.inBackground(app.processIdentifier) })
+                    s.resetWindowFrames()
+                    if !args.contains("--no-overlay") && eyes.area.width > 1 {
+                        Overlay.shared.cover(eyes.area)
+                        Overlay.shared.working(true)
+                    }
+                    print("bound window \(actual) pid=\(app.processIdentifier)")
+                    s.ctrl(["bound_window": actual, "bound_ok": true])
+                } catch {
+                    print("bind failed \(lower): \(error)")
+                    s.ctrl(["bound_window": lower, "bound_ok": false, "reason": "capture_failed"])
+                }
+            }
+        }
+    }
     s.start(); s.ctrl(["settle_ms": num("settle", 0), "after_action": !args.contains("--free")]); if let x = opt("options"), let o = try? JSONSerialization.jsonObject(with: Data(x.utf8)) { s.ctrl(["options": o]) }; usleep(400_000); if let x = opt("say") { s.say(x) }
     let ears = Ears(); ears.limit = num("limit", 200)
     if let x = opt("hear") {                                   // a sound file instead of the microphone; --mac: the recognizer of this Mac, else the server's
@@ -213,13 +251,42 @@ case "bg-check":                                              // 无干扰后台
     }
     // 等 holdSafety (1.2s) 触发释放，再核查鼠标位置与前台焦点是否零变化。
     RunLoop.main.run(until: Date().addingTimeInterval(1.5))
+    var switchedOk = true
+    if let pid2 = opt("switch-to").flatMap({ pid_t($0) }) {
+        guard let app2 = NSRunningApplication(processIdentifier: pid2), !app2.isTerminated,
+              WindowBinding.inBackground(pid2), let win2 = WindowBinding.visible(pid2).first else {
+            fail("switch-to window unavailable or not in background: \(pid2)")
+        }
+        hands.rebind(pid: pid2, window: { win2 }, canPost: { !app2.isTerminated && WindowBinding.inBackground(pid2) })
+        if !args.contains("--no-overlay") {
+            MainActor.assumeIsolated { Overlay.shared.cover(win2.frame) }
+        }
+        let prog2 = "«click!\(at)>type!\"\(text)\"»"
+        var r2 = RilReader()
+        var pending2 = 0
+        for step in r2.feed(Substring(prog2)) {
+            pending2 += 1
+            hands.run(step, refused: {
+                DispatchQueue.main.async { pending2 -= 1 }
+            }) { _ in
+                DispatchQueue.main.async { pending2 -= 1 }
+            }
+        }
+        let d2 = Clock.ms() + 1500
+        while pending2 > 0 && Clock.ms() < d2 {
+            RunLoop.main.run(until: Date().addingTimeInterval(0.02))
+        }
+        switchedOk = pending2 == 0 && hands.pid == pid2
+        print("bg-switch to pid=\(pid2) window=\(win2.id) ok=\(switchedOk)")
+    }
     let frontAfter = NSWorkspace.shared.frontmostApplication?.processIdentifier ?? 0
     let mouseAfter = CGEvent(source: nil)?.location ?? .zero
     let moved = hypot(mouseAfter.x - mouseBefore.x, mouseAfter.y - mouseBefore.y)
     MainActor.assumeIsolated { Overlay.shared.reset() }
-    print(String(format: "bg-check pending=%d focusUnchanged=%@ mouseMovedPx=%.2f window=%u frame=%.0fx%.0f",
-                 pending, frontBefore == frontAfter ? "true" : "false", moved, win.id, win.frame.width, win.frame.height))
-    exit(frontBefore == frontAfter && moved < 0.5 ? 0 : 1)
+    print(String(format: "bg-check pending=%d focusUnchanged=%@ mouseMovedPx=%.2f window=%u frame=%.0fx%.0f switched=%@",
+                 pending, frontBefore == frontAfter ? "true" : "false", moved, win.id, win.frame.width, win.frame.height,
+                 switchedOk ? "true" : "false"))
+    exit(frontBefore == frontAfter && moved < 0.5 && switchedOk ? 0 : 1)
 
 case "hear":                                                  // speech alone:  live hear [--file x.wav] [--seconds 10] [--limit 200] [--trace]
     let ears = Ears(); ears.limit = num("limit", 200); ears.trace = args.contains("--trace"); ears.onSentence = { t, last, end in print(String(format: "SENTENCE, %.0f ms after the last sound: %@", end - last, t)) }
