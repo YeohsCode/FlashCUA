@@ -168,6 +168,8 @@ case "run":                                                   // a session witho
     }
     if !args.contains("--no-overlay") && eyes.area.width > 1 {
         MainActor.assumeIsolated {
+            // CLI 进程必须切为 .accessory 策略，WindowServer 才会把透明虚拟光标 NSPanel 合成显示到屏幕上。
+            NSApplication.shared.setActivationPolicy(.accessory)
             Overlay.shared.cover(eyes.area)
             Overlay.shared.working(true)
             hands.show = { n, p, t in MainActor.assumeIsolated { Overlay.shared.act(n, p, t) } }
@@ -267,6 +269,7 @@ case "bg-check":                                              // 无干扰后台
     hands.canPost = { !app.isTerminated && WindowBinding.inBackground(targetPid) }
     if !args.contains("--no-overlay") {
         MainActor.assumeIsolated {
+            NSApplication.shared.setActivationPolicy(.accessory)
             Overlay.shared.cover(win.frame)
             Overlay.shared.working(true)
             hands.show = { n, p, t in MainActor.assumeIsolated { Overlay.shared.act(n, p, t) } }

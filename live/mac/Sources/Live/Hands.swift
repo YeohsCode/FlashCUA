@@ -32,9 +32,14 @@ final class Hands {
         return !rejected && lock.withLock { epoch == inputEpoch } && target == window?() && (canPost?() ?? true)
     }
     private var editing: WindowBinding?
+    // 后台窗口模式下缓存最近一次 click! 命中的 AX 输入框，解决后台 Chrome kAXFocusedUIElementAttribute 返回 -25212 的问题。
+    private var axFocusedElement: AXUIElement?
+    private var axFocusedPid: pid_t?
     private func endEditing() {
         editing?.localKeyState(false)
         editing = nil
+        axFocusedElement = nil
+        axFocusedPid = nil
     }
     // Keep AppKit's local editing state for this binding until a real
     // task boundary. A fixed timeout can expire during a model turn,
@@ -225,7 +230,73 @@ final class Hands {
         e?.flags = f
         post(e, to: recipient)
     }
+    /// 后台窗口模式下优先通过 AXUIElementCopyElementAtPosition 直接触发原生控件动作
+    /// （AXPress / 后台输入框聚焦），避免激活目标应用或依赖 WindowServer 鼠标命中。
+    private func tryAXClick(at p: CGPoint, pid: pid_t) -> Bool {
+        let appAX = AXUIElementCreateApplication(pid)
+        AXUIElementSetMessagingTimeout(appAX, 0.25)
+        var hitRef: AXUIElement?
+        guard AXUIElementCopyElementAtPosition(appAX, Float(p.x), Float(p.y), &hitRef) == .success,
+              let hit = hitRef else { return false }
+        let pressRoles: Set<String> = [
+            kAXButtonRole as String, "AXLink", "AXTab", kAXRadioButtonRole as String,
+            kAXCheckBoxRole as String, kAXMenuButtonRole as String, kAXPopUpButtonRole as String,
+        ]
+        let inputRoles: Set<String> = [
+            kAXTextFieldRole as String, "AXSearchField", kAXComboBoxRole as String, kAXTextAreaRole as String,
+        ]
+        var cur: AXUIElement? = hit
+        for _ in 0..<3 {
+            guard let el = cur else { break }
+            var owner: pid_t = 0
+            if AXUIElementGetPid(el, &owner) != .success || owner != pid { break }
+            var roleRef: CFTypeRef?
+            let role = (AXUIElementCopyAttributeValue(el, kAXRoleAttribute as CFString, &roleRef) == .success)
+                ? (roleRef as? String ?? "") : ""
+            if inputRoles.contains(role) {
+                axFocusedElement = el
+                axFocusedPid = pid
+                _ = AXUIElementSetAttributeValue(el, kAXFocusedAttribute as CFString, kCFBooleanTrue)
+                FileHandle.standardError.write(Data("bg path=ax_focus\n".utf8))
+                return true
+            }
+            if pressRoles.contains(role) {
+                if AXUIElementPerformAction(el, kAXPressAction as CFString) == .success {
+                    axFocusedElement = nil
+                    axFocusedPid = nil
+                    FileHandle.standardError.write(Data("bg path=ax_press\n".utf8))
+                    return true
+                }
+            }
+            var parentRef: CFTypeRef?
+            if AXUIElementCopyAttributeValue(el, kAXParentAttribute as CFString, &parentRef) == .success,
+               let parentRef, CFGetTypeID(parentRef) == AXUIElementGetTypeID() {
+                cur = (parentRef as! AXUIElement)
+            } else {
+                break
+            }
+        }
+        return false
+    }
+
+    private func tryAXType(_ text: String, pid: pid_t) -> Bool {
+        guard let el = (axFocusedPid == pid ? axFocusedElement : nil) else { return false }
+        var owner: pid_t = 0
+        guard AXUIElementGetPid(el, &owner) == .success, owner == pid else { return false }
+        var settable = DarwinBoolean(false)
+        if AXUIElementIsAttributeSettable(el, kAXSelectedTextAttribute as CFString, &settable) == .success,
+           settable.boolValue,
+           AXUIElementSetAttributeValue(el, kAXSelectedTextAttribute as CFString, text as CFString) == .success {
+            return true
+        }
+        return false
+    }
+
     private func click(_ p: CGPoint?, _ b: CGMouseButton, _ n: Int, _ f: CGEventFlags) {
+        if let pid, b == .left, n == 1, f.isEmpty, let p, tryAXClick(at: p, pid: pid) {
+            at = p
+            return
+        }
         let (d, u): (CGEventType, CGEventType) = b == .left ? (.leftMouseDown, .leftMouseUp) : b == .right ? (.rightMouseDown, .rightMouseUp) : (.otherMouseDown, .otherMouseUp)
         if let p { at = p; mouse(.mouseMoved, .left, 0, f); gap(target == nil ? 1 : 15) }
         for k in 1...n { mouse(d, b, Int64(k), f); gap(target == nil ? 4 : 24); mouse(u, b, Int64(k), f); if k < n { gap(target == nil ? 20 : 52) } }
@@ -452,9 +523,13 @@ final class Hands {
             if line.offset > 0 { tap(CGKeyCode(kVK_Return), []) }
             let segment = String(line.element)
             if segment.isEmpty { continue }
-            // 后台窗口隔离模式（pid != nil）：严禁切换全局系统输入源 TISSelectInputSource，
-            // 也禁止在 AX 与 CGEvent 之间反复横跳，统一通过私有事件源 postToPid 直接投递 Unicode。
-            if pid != nil {
+            // 后台窗口隔离模式（pid != nil）：严禁切换全局系统输入源 TISSelectInputSource。
+            // 优先走上次点击缓存的后台 AX 输入框写入，否则回退至私有事件源 postToPid 直接投递 Unicode。
+            if let pid {
+                if tryAXType(segment, pid: pid) {
+                    gap(4)
+                    continue
+                }
                 for c in segment {
                     guard inputCurrent else { rejected = true; return }
                     let scalars = Array(c.utf16)
@@ -538,8 +613,22 @@ final class Hands {
         for (g, k) in m.reversed() { now.remove(g); let e = CGEvent(keyboardEventSource: src, virtualKey: k, keyDown: false); e?.type = .flagsChanged; e?.flags = now; post(e, releasing: true) }
     }
     private func flags(_ k: [String]) -> CGEventFlags { var f: CGEventFlags = []; for x in k { if let m = Hands.modifiers[x.lowercased()] { f.insert(m) } }; return f }
+    private func tryAXConfirm(pid: pid_t) -> Bool {
+        guard let el = (axFocusedPid == pid ? axFocusedElement : nil) else { return false }
+        var owner: pid_t = 0
+        guard AXUIElementGetPid(el, &owner) == .success, owner == pid else { return false }
+        if AXUIElementPerformAction(el, kAXConfirmAction as CFString) == .success {
+            FileHandle.standardError.write(Data("bg path=ax_confirm\n".utf8))
+            return true
+        }
+        return false
+    }
+
     private func press(_ k: [String]) {
         let f = flags(k).union(heldFlags); let plain = k.filter { Hands.modifiers[$0.lowercased()] == nil }
+        if let pid, f.isEmpty, plain.count == 1, ["return", "enter"].contains(plain[0].lowercased()), tryAXConfirm(pid: pid) {
+            return
+        }
         for x in plain { if let c = Hands.codes[x.lowercased()] { tap(c, f) } else if let (c, shift) = Hands.character(x) { tap(c, shift ? f.union(.maskShift) : f) } else { type(x) } }
     }
     static let modifiers: [String: CGEventFlags] = ["ctrl": .maskControl, "control": .maskControl, "control_l": .maskControl, "shift": .maskShift, "shift_l": .maskShift, "alt": .maskAlternate, "alt_l": .maskAlternate, "option": .maskAlternate, "cmd": .maskCommand, "command": .maskCommand, "super": .maskCommand, "super_l": .maskCommand, "win": .maskCommand, "meta": .maskCommand, "fn": .maskSecondaryFn]
