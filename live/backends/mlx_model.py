@@ -14,7 +14,6 @@ from mlx_vlm.apc import _clone_prompt_cache_for_apc
 from mlx_vlm.generate import generate_step
 from tokenizers.decoders import DecodeStream
 
-from . import pointer
 from .ninfer import GRAMMAR, PLAIN
 
 
@@ -27,13 +26,10 @@ CHUNK = 512
 class RIL:
     """Mask only the answer. During reasoning allow the normal Qwen vocabulary."""
 
-    def __init__(self, engine, thinking, limit):
+    def __init__(self, engine, thinking):
         self.matcher = xgr.GrammarMatcher(engine.grammar)
         self.thinking = thinking
         self.mark = engine.mark
-        # Reserve part of the existing budget for one complete RIL answer.
-        # Only close reasoning. Never synthesize the action or its arguments.
-        self.remaining = limit - min(128, limit // 4)
         self.mask = xgr.allocate_token_bitmask(1, engine.vocab)
         self.shifts = mx.arange(32, dtype=mx.uint32)
         self.first = True
@@ -51,9 +47,6 @@ class RIL:
             elif not self.matcher.accept_token(token):
                 raise RuntimeError("Token outside the Live RIL grammar")
         if self.thinking:
-            if self.remaining == 0:
-                return mx.where(mx.arange(logits.shape[-1]) == self.mark, mx.zeros_like(logits), -mx.inf)
-            self.remaining -= 1
             return logits
         if self.matcher.is_terminated():
             return logits
@@ -107,10 +100,8 @@ class Engine:
     def __init__(self, path, worker):
         self.worker = worker
         config = json.loads((path / "config.json").read_text())
-        if (config.get("model_type") != "qwen4_moe"
-                or config.get("quantization", {}).get("bits") != 4
-                or not config.get("vision_config")):
-            raise ValueError("Expected local Qwen4 MoE MLX 4-bit vision weights")
+        if config.get("model_type") != "qwen4_moe" or not config.get("vision_config"):
+            raise ValueError("Expected local Qwen4 MoE MLX vision weights")
         if not mx.metal.is_available():
             raise RuntimeError("MLX Metal is unavailable")
         mx.set_default_device(mx.gpu)
@@ -123,8 +114,8 @@ class Engine:
         self.eos = config["eos_token_id"]
         self.mark, = tok.encode("</think>", add_special_tokens=False)
         info = xgr.TokenizerInfo.from_huggingface(tok, vocab_size=self.vocab, stop_token_ids=self.eos)
-        self.grammar = xgr.GrammarCompiler(info).compile_grammar(pointer.grammar(GRAMMAR).replace(PLAIN, UNICODE))
-        print(f"Qwen4 MLX 4-bit ready on {mx.default_device()} in {time.monotonic() - start:.2f}s",
+        self.grammar = xgr.GrammarCompiler(info).compile_grammar(GRAMMAR.replace(PLAIN, UNICODE))
+        print(f"Qwen4 MLX ready on {mx.default_device()} in {time.monotonic() - start:.2f}s",
               flush=True)
 
     def pixels(self, frames):
@@ -156,7 +147,7 @@ class Engine:
         positions, deltas = lm.get_rope_index(tokens, grids, None, None)
         lm._position_ids, lm._rope_deltas = positions, deltas
         pixels, suffix_grids = self.pixels([f for pos, f in at if pos >= n])
-        ril = RIL(self, effort != "off", limit) if grammar and limit else None
+        ril = RIL(self, effort != "off") if grammar and limit else None
         decoder = DecodeStream(skip_special_tokens=False)
         check()
 

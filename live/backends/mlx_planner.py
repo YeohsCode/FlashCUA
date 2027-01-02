@@ -1,0 +1,559 @@
+"""Minimal Planner -> Executor hierarchy for local Qwen4 MLX sessions.
+
+Uses the single loaded MLX engine for both roles:
+- Planner (effort="low", grammar=False, isolated KV cache): decomposes the user
+  goal into short verifiable GUI steps, inspects the latest screenshot after
+  each step (or step budget), and decides continue / retry / replan / done.
+- Executor (effort="off", full RIL grammar): runs each short atomic step on a
+  fresh, compact context (~3 s/turn) with a generic no-change repeat warning.
+
+Enabled only when options["planner"] is truthy; default mlx.Session is unchanged.
+"""
+
+import asyncio
+import json
+import re
+import subprocess
+import threading
+
+import session
+import wire
+from . import Delta, mlx
+
+MAX_STEPS = 8
+MAX_STEP_TURNS = 16
+MAX_STEP_RETRIES = 2
+MAX_REPLANS = 6
+MAX_PLANNER_TOKENS = 1024
+MAX_ACTION_DIGEST = 8
+REPEAT_DISTANCE = 8
+EARLY_VERIFY_REPEATS = 4
+# Default protected bundles: prevent Executor from typing or pressing Enter
+# into AI assistants, IDEs, terminals, or sensitive system surfaces.
+DEFAULT_BLOCKED_PREFIXES = (
+    "com.openai.",
+    "com.google.antigravity",
+    "com.todesktop.230313mzl4w4u92",  # Cursor
+    "com.microsoft.vscode",
+    "dev.zed.zed",
+    "com.apple.dt.xcode",
+    "com.jetbrains.",
+    "com.apple.terminal",
+    "com.googlecode.iterm2",
+    "dev.warp.warp",
+    "com.mitchellh.ghostty",
+    "com.apple.scripteditor2",
+    "com.apple.systempreferences",
+    "com.apple.keychainaccess",
+)
+
+
+def _frontmost_bundle():
+    """Return the active macOS bundle identifier using read-only lsappinfo."""
+    try:
+        front = subprocess.run(
+            ["/usr/bin/lsappinfo", "front"],
+            capture_output=True, text=True, timeout=0.5, check=False,
+        ).stdout.strip()
+        if not front:
+            return None
+        info = subprocess.run(
+            ["/usr/bin/lsappinfo", "info", "-only", "bundleid", "-app", front],
+            capture_output=True, text=True, timeout=0.5, check=False,
+        ).stdout
+        m = re.search(r'"CFBundleIdentifier"="([^"]+)"', info)
+        return m.group(1).lower() if m else None
+    except (OSError, subprocess.SubprocessError):
+        return None
+
+
+def _is_blocked_action(program, bundle, blocked_prefixes):
+    """Block text/non-navigation keys directed at protected foreground apps."""
+    if not bundle or not any(bundle.startswith(p) for p in blocked_prefixes):
+        return False
+    body = program.partition("«")[2].rpartition("»")[0].strip()
+    op, sep, args = body.partition("!")
+    if not sep:
+        return False
+    if op == "type":
+        return True
+    if op in ("key", "keydown"):
+        norm = re.sub(r"\s+", "", args.lower())
+        if norm in ("cmd,space", "command,space", "cmd,tab", "command,tab"):
+            return False
+        return True
+    return False
+
+
+def _extract_json(text):
+    """Return the first JSON object emitted after </think>, if valid."""
+    body = text.rpartition("</think>")[2].strip() if "</think>" in text else text.strip()
+    fenced = re.search(r"```(?:json)?\s*(\{.*?\})\s*```", body, re.DOTALL)
+    candidates = [fenced.group(1)] if fenced else []
+    start = body.find("{")
+    end = body.rfind("}")
+    if start != -1 and end > start:
+        candidates.append(body[start:end + 1])
+    for raw in candidates:
+        try:
+            data = json.loads(raw)
+        except ValueError:
+            continue
+        if isinstance(data, dict):
+            return data
+    return None
+
+
+def _action_signature(program):
+    """Normalize one RIL program into a coarse key for repeat detection."""
+    body = program.partition("«")[2].rpartition("»")[0].strip()
+    op, sep, args = body.partition("!")
+    if not sep or op in ("noop", "done", "fail", "answer", "pause"):
+        return None
+    if op in ("click", "right", "middle", "double", "triple", "move"):
+        nums = re.findall(r"-?\d+", args)
+        if len(nums) >= 2:
+            return (op, int(nums[0]), int(nums[1]))
+    return (op, args.strip())
+
+
+def _same_action(prev, curr):
+    if prev is None or curr is None or prev[0] != curr[0]:
+        return False
+    if len(prev) == 3 and len(curr) == 3:
+        return abs(prev[1] - curr[1]) <= REPEAT_DISTANCE and abs(prev[2] - curr[2]) <= REPEAT_DISTANCE
+    return prev == curr
+
+
+def _summarize_action(program):
+    body = program.partition("«")[2].rpartition("»")[0].strip()
+    return body[:100]
+
+
+def _out_of_bounds_point(program, units):
+    """Return the first (x, y) pair outside 0..units, or None."""
+    if not units or len(units) != 2:
+        return None
+    body = program.partition("«")[2].rpartition("»")[0].strip()
+    op, sep, args = body.partition("!")
+    if not sep or op not in ("click", "right", "middle", "double", "triple", "move", "drag"):
+        return None
+    nums = [int(n) for n in re.findall(r"-?\d+", args)]
+    limit_x, limit_y = int(units[0]), int(units[1])
+    for i in range(0, len(nums) - 1, 2):
+        x, y = nums[i], nums[i + 1]
+        if not (0 <= x <= limit_x and 0 <= y <= limit_y):
+            return (x, y)
+    return None
+
+
+def _planner_prompt_plan(goal):
+    return (
+        "You are a desktop GUI planner. Look at the current screenshot and break the "
+        "user's goal into 3 to 6 short, concrete, visually verifiable GUI steps.\n"
+        "Rules:\n"
+        "- Preserve the user's language for any content to be created on screen.\n"
+        "- Use normal desktop GUI apps appropriate for the user's goal (and respect "
+        "any specific app named by the user).\n"
+        "- NEVER delegate, type into, or send the task to any AI assistant, chat app, "
+        "IDE, code editor, or coding agent.\n"
+        "- Never open Terminal, shells, or run scripts.\n"
+        "- Keep each step small enough to finish in roughly 5-15 GUI actions.\n"
+        "- If the user asks for external data, web info, or images, include explicit "
+        "steps to gather/save/insert them with normal desktop apps.\n"
+        "- Keep your internal reasoning very brief (at most 3 short sentences).\n"
+        "- Return ONLY valid JSON: {\"steps\": [\"step 1\", \"step 2\", ...]}\n\n"
+        f"User goal: {goal}"
+    )
+
+
+def _planner_prompt_verify(goal, steps, index, exit_reason, digest):
+    done = steps[:index]
+    current = steps[index] if index < len(steps) else "(none)"
+    remaining = steps[index + 1:]
+    history_text = "; ".join(digest) if digest else "(no actions yet)"
+    return (
+        "You are verifying progress on a desktop GUI task from the latest screenshot.\n"
+        "Rules:\n"
+        "- Trust only what is actually visible in the screenshot, never assumptions.\n"
+        "- Preserve the user's language for any created content.\n"
+        "- NEVER delegate, type into, or send the task to any AI assistant, chat app, "
+        "IDE, code editor, or coding agent.\n"
+        "- Never open Terminal, shells, or run scripts.\n"
+        "- Keep your internal reasoning very brief (at most 3 short sentences).\n"
+        "- Choose one status:\n"
+        "  * \"done\": EVERY requirement of the user goal is visibly complete.\n"
+        "  * \"continue\": the current step is visibly complete; move to the next step.\n"
+        "  * \"retry\": the current step is NOT complete yet; include a concise tip in \"note\".\n"
+        "  * \"replan\": the remaining plan needs updating; supply \"next_steps\" (1-5 short steps).\n"
+        "  * \"abort\": impossible or unsafe to continue.\n"
+        "- Return ONLY valid JSON:\n"
+        "  {\"status\": \"continue\", \"note\": \"short reason\", \"next_steps\": []}\n\n"
+        f"User goal: {goal}\n"
+        f"Completed steps: {json.dumps(done, ensure_ascii=False)}\n"
+        f"Current step ({index + 1}/{len(steps)}): {current}\n"
+        f"Remaining steps: {json.dumps(remaining, ensure_ascii=False)}\n"
+        f"Executor stopped because: {exit_reason}\n"
+        f"Recent executor actions: {history_text}"
+    )
+
+
+def _executor_instruction(goal, completed, steps, index, tip=""):
+    total = max(1, len(steps))
+    current = steps[index] if index < len(steps) else goal
+    done_text = "; ".join(completed) if completed else "none"
+    parts = [
+        f"Overall goal: {goal}",
+        f"Completed steps: {done_text}",
+        f"Current step ({index + 1}/{total}): {current}",
+        "Stay focused only on the current step using normal GUI controls. "
+        "NEVER delegate or type into any AI assistant, IDE, code editor, or Terminal. "
+        "Do not run scripts or switch to unrelated apps. "
+        "Preserve the user's language for created content. "
+        "Call «done!» as soon as the current step is visibly complete, "
+        "or «fail!» if you are blocked.",
+    ]
+    if tip:
+        parts.append(f"Planner hint: {tip}")
+    return "\n".join(parts)
+
+
+class _ProxyLink:
+    """Suppress intermediate Executor done!/fail! signals from reaching the client."""
+
+    def __init__(self, inner, owner):
+        self._inner = inner
+        self._owner = owner
+
+    def __getattr__(self, name):
+        return getattr(self._inner, name)
+
+    def send(self, kind, data):
+        if kind == wire.TOKENS and self._owner._suppress_terminal:
+            rewritten = []
+            for n, frame, fin, text in wire.parse_tokens(data):
+                if fin and re.search(r"«\s*(?:done|fail|answer)!", text):
+                    rewritten.append((n, frame, True, b"\xc2\xabnoop!\xc2\xbb"))
+                elif fin and self._owner._should_block_program(text):
+                    rewritten.append((n, frame, True, b"\xc2\xabnoop!\xc2\xbb"))
+                else:
+                    rewritten.append((n, frame, fin, text.encode()))
+            if rewritten:
+                return self._inner.send(kind, wire.tokens(rewritten))
+        return self._inner.send(kind, data)
+
+
+class PlannerSession(mlx.Session):
+    """Two-tier local Qwen4 session: low-frequency Planner, fast Executor."""
+
+    def __init__(self, engine, link, frames, o):
+        self._real_link = link
+        self._suppress_terminal = True
+        proxy = _ProxyLink(link, self)
+        self.planner_prefixes = {}
+        self.goal = ""
+        self.steps = []
+        self.step_index = 0
+        self.completed_steps = []
+        self.step_tip = ""
+        self.step_turns = 0
+        self.step_retries = 0
+        self.replans = 0
+        self.needs_plan = False
+        self.step_digest = []
+        self._last_sig = None
+        self._last_view = None
+        self._repeat_no_change = 0
+        self._guard_notice = ""
+        self._blocked_prefixes = tuple(
+            p.lower() for p in o.get("blocked_apps", DEFAULT_BLOCKED_PREFIXES)
+        )
+        self._frontmost_fn = o.get("frontmost_fn", _frontmost_bundle)
+        self.max_step_turns = int(o.get("max_step_turns", MAX_STEP_TURNS))
+        self.max_step_retries = int(o.get("max_step_retries", MAX_STEP_RETRIES))
+        self.max_replans = int(o.get("max_replans", MAX_REPLANS))
+        self.early_verify_repeats = int(o.get("early_verify_repeats", EARLY_VERIFY_REPEATS))
+        super().__init__(engine, proxy, frames, o)
+
+    def _say(self, t, t_mac, text):
+        cleaned = text.strip()
+        if cleaned:
+            self.goal = cleaned
+            self.steps = []
+            self.step_index = 0
+            self.completed_steps = []
+            self.step_tip = ""
+            self.step_turns = 0
+            self.step_retries = 0
+            self.replans = 0
+            self.needs_plan = True
+            self._reset_repeat_tracker()
+            self.step_digest.clear()
+        super()._say(t, t_mac, text)
+
+    def _reset_repeat_tracker(self):
+        self._last_sig = None
+        self._last_view = None
+        self._repeat_no_change = 0
+
+    def _should_block_program(self, program):
+        oob = _out_of_bounds_point(program, self.units)
+        if oob is not None:
+            self._guard_notice = (
+                f"Blocked: coordinate {oob[0]},{oob[1]} is outside valid pixel bounds "
+                f"0..{int(self.units[0])}, 0..{int(self.units[1])}. Use pixel coordinates "
+                "inside this exact range."
+            )
+            self.log.append(dict(out_of_bounds=1, at=session.now()))
+            print(f"[planner] OOB blocked {program[:60]!r} vs units={self.units}", flush=True)
+            return True
+        bundle = self._frontmost_fn()
+        if _is_blocked_action(program, bundle, self._blocked_prefixes):
+            self._guard_notice = (
+                f"Blocked: frontmost app ({bundle}) is protected. "
+                "Do not type or submit into it; press cmd+space or switch to "
+                "the target desktop app."
+            )
+            self.log.append(dict(guard_blocked=1, at=session.now()))
+            print(f"[planner] GUARD blocked {program[:60]!r} in {bundle}", flush=True)
+            return True
+        return False
+
+    def _reset_executor_context(self):
+        # Start each atomic step on a clean, short KV window while preserving
+        # the system prompt cache across steps.
+        self.ctx.turns.clear()
+        self.ctx.cut = 0
+        self.ctx.full_from = 0
+        self.next = None
+        self.ahead_done = None
+        self.shrunk = None
+        self._prepare_cut = None
+        system_prefix = self.prefixes.get("system")
+        self.prefixes.clear()
+        if system_prefix is not None:
+            self.prefixes["system"] = system_prefix
+        self.step_turns = 0
+        self.step_digest.clear()
+        self._reset_repeat_tracker()
+
+    def _action_status(self, f):
+        base = super()._action_status(f)
+        notes = []
+        if self._guard_notice:
+            notes.append(self._guard_notice)
+            self._guard_notice = ""
+        if self._repeat_no_change >= 2:
+            notes.append(
+                f"Warning: the screen did not change after repeating the same action "
+                f"{self._repeat_no_change} times. Do not repeat it; wait briefly or "
+                "try a different approach."
+            )
+        if not notes:
+            return base
+        return f"{base}\n" + "\n".join(notes) if base else "\n".join(notes)
+
+    async def _ask_planner(self, frame, prompt_text):
+        """Run one isolated effort='low' reasoning pass on the current frame."""
+        import models
+
+        pctx = session.Context(self.frames)
+        # Keep the prompt minimal and unconstrained by RIL grammar so Planner
+        # can reason briefly and emit clean JSON.
+        models.configure(pctx, "qwen4", {
+            "sizes": self.o.get("sizes", [[1280, 736]]),
+            "effort": "low",
+            "words": True,
+            "system": "You are a concise, visual-evidence-driven desktop GUI planner.",
+        })
+        ids, at, _ = pctx.prompt(0, 0, frame, prompt_text, "", tail=True)
+        cancel = threading.Event()
+
+        def check(*_):
+            if cancel.is_set() or self.closed:
+                raise mlx.Interrupted
+
+        stream = self.engine.generate(
+            ids, at, self.planner_prefixes, "planner", MAX_PLANNER_TOKENS,
+            sample=dict(temperature=0.2, top_p=0.95, top_k=20),
+            never=None, effort="low", grammar=False, check=check,
+        )
+        run = self.loop.run_in_executor
+        chunks = []
+        t0 = session.now()
+        tokens = 0
+        try:
+            while True:
+                out = await run(self.engine.worker, next, stream, None)
+                check()
+                if out is None:
+                    break
+                delta = Delta(*out)
+                chunks.append(delta.text)
+                tokens = delta.answer_tokens or tokens + 1
+                if delta.finished:
+                    break
+        except mlx.Interrupted:
+            return None
+        finally:
+            await run(self.engine.worker, stream.close)
+            self.planner_prefixes.clear()
+        text = "".join(chunks)
+        ms = session.now() - t0
+        self.log.append(dict(planner_ms=ms, planner_tokens=tokens, at=session.now()))
+        parsed = _extract_json(text)
+        print(f"[planner] {tokens} tok in {ms:.0f} ms (json={'ok' if parsed else 'missing'})", flush=True)
+        return parsed
+
+    def _emit_final(self, frame, kind, note):
+        """Send the final user-visible done!/fail! program to the real client."""
+        safe = json.dumps((note or kind).replace("«", "").replace("»", "")[:240], ensure_ascii=False)
+        program = f"«{kind}!{safe}»"
+        self.n += 1
+        self._suppress_terminal = False
+        try:
+            self._real_link.send(wire.TOKENS, wire.tokens([(self.n, frame.n if frame else self.used, True, program.encode())]))
+        finally:
+            self._suppress_terminal = True
+        self.resting = True
+        self.said.clear()
+        self.needs_plan = False
+        print(f"[planner] FINAL {kind}: {note}", flush=True)
+
+    async def _plan_initial(self, frame):
+        data = await self._ask_planner(frame, _planner_prompt_plan(self.goal))
+        raw_steps = data.get("steps") if isinstance(data, dict) else None
+        steps = [s.strip() for s in (raw_steps or []) if isinstance(s, str) and s.strip()][:MAX_STEPS]
+        if not steps:
+            steps = [self.goal]
+        self.steps = steps
+        self.step_index = 0
+        self.completed_steps = []
+        self.step_tip = ""
+        self.needs_plan = False
+        self._reset_executor_context()
+        print(f"[planner] PLAN ({len(steps)} steps): {steps}", flush=True)
+
+    async def _verify_step(self, frame, exit_reason):
+        data = await self._ask_planner(
+            frame,
+            _planner_prompt_verify(self.goal, self.steps, self.step_index, exit_reason, self.step_digest),
+        )
+        status = (data or {}).get("status", "retry")
+        note = str((data or {}).get("note", "")).strip()
+        next_steps = (data or {}).get("next_steps") or []
+        print(f"[planner] VERIFY step {self.step_index + 1}/{len(self.steps)} "
+              f"({exit_reason}) -> {status}: {note}", flush=True)
+
+        if status == "done":
+            self._emit_final(frame, "done", note or "Task completed.")
+            return
+        if status == "abort":
+            self._emit_final(frame, "fail", note or "Planner aborted task.")
+            return
+        if status == "continue":
+            if self.step_index < len(self.steps):
+                self.completed_steps.append(self.steps[self.step_index])
+            self.step_index += 1
+            self.step_retries = 0
+            self.step_tip = note
+            if self.step_index >= len(self.steps):
+                if self.replans >= self.max_replans:
+                    self._emit_final(frame, "fail", note or "Max replans reached before completion.")
+                    return
+                self.replans += 1
+                await self._plan_initial(frame)
+            else:
+                self._reset_executor_context()
+        elif status == "replan":
+            if self.replans >= self.max_replans:
+                self._emit_final(frame, "fail", note or "Max replans reached.")
+                return
+            self.replans += 1
+            cleaned = [s.strip() for s in next_steps if isinstance(s, str) and s.strip()][:MAX_STEPS]
+            if cleaned:
+                if exit_reason == "done" and self.step_index < len(self.steps):
+                    self.completed_steps.append(self.steps[self.step_index])
+                self.steps = self.completed_steps + cleaned
+                self.step_index = len(self.completed_steps)
+            self.step_retries = 0
+            self.step_tip = note
+            self._reset_executor_context()
+            print(f"[planner] REPLAN -> {self.steps[self.step_index:]}", flush=True)
+        else:  # retry (or malformed JSON fallback)
+            self.step_retries += 1
+            self.step_tip = note or "Previous attempt did not complete the step; try another approach."
+            if self.step_retries > self.max_step_retries:
+                if self.replans >= self.max_replans:
+                    self._emit_final(frame, "fail", note or "Step repeatedly failed.")
+                    return
+                self.replans += 1
+                self.step_retries = 0
+                await self._plan_initial(frame)
+            else:
+                self._reset_executor_context()
+
+        # Re-activate Executor immediately with the updated atomic instruction.
+        if not self.resting and self.goal:
+            instr = _executor_instruction(
+                self.goal, self.completed_steps, self.steps, self.step_index, self.step_tip
+            )
+            self.said.clear()
+            self.said.append(instr)
+            self.hold = 0
+
+    async def turn(self, f):
+        if f is not None and self.needs_plan and self.goal:
+            # Intercept initial user goal turn: produce a plan, then replace
+            # the queued message with atomic step 1 for the Executor.
+            self.said.clear()
+            self.sentences.clear()
+            await self._plan_initial(f)
+            if self.resting or self.closed:
+                return
+            instr = _executor_instruction(
+                self.goal, self.completed_steps, self.steps, self.step_index, self.step_tip
+            )
+            self.said.append(instr)
+
+        await super().turn(f)
+        if self.closed or self.stopped or not self.goal or not self.steps:
+            return
+        if not self.log or "tokens" not in self.log[-1]:
+            return
+
+        row = self.log[-1]
+        text = row.get("text", "")
+        sig = _action_signature(text)
+        if sig is not None:
+            if _same_action(self._last_sig, sig) and f is not None and f.view == self._last_view:
+                self._repeat_no_change += 1
+            else:
+                self._repeat_no_change = 1
+            self._last_sig = sig
+            self._last_view = f.view if f is not None else self._last_view
+        self.step_turns += 1
+        self.step_digest.append(_summarize_action(text))
+        self.step_digest = self.step_digest[-MAX_ACTION_DIGEST:]
+
+        exit_reason = None
+        if re.search(r"«\s*done!", text):
+            exit_reason = "done"
+        elif re.search(r"«\s*fail!", text):
+            exit_reason = "fail"
+        elif re.search(r"«\s*answer!", text):
+            exit_reason = "answer"
+        elif self._repeat_no_change >= self.early_verify_repeats:
+            exit_reason = "repeated_no_change"
+            self.log.append(dict(early_verify=self._repeat_no_change, at=session.now()))
+        elif self.step_turns >= self.max_step_turns:
+            exit_reason = "turn_budget"
+
+        if exit_reason is not None and f is not None:
+            # _ProxyLink rewrote the terminal token into noop!, so clear the
+            # pending action wait instead of stalling 1.5 s on the next step.
+            self.need_at = 0.0
+            self.resting = False
+            await self._verify_step(self.latest or f, exit_reason)
+            if not self.resting:
+                self.wake.set()

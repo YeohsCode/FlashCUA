@@ -51,6 +51,8 @@ final class Hands {
     let dry: Bool
     static let mark: Int64 = 0x4C495645       // on every event of ours, so that the stop key only reacts to the user's
     private let q = DispatchQueue(label: "hands", qos: .userInteractive), src: CGEventSource?
+    // 独立的私有事件源，避免中文输入法与物理修饰键状态污染 Unicode 文本注入。
+    private let unicodeSrc: CGEventSource?
     private var at = CGPoint.zero, epoch = 0
     /// What keydown! and mousedown! hold down until keyup! and mouseup! (only touched on q). Dropping lets go of all of it.
     private var heldKeys: [(String, CGKeyCode)] = [], heldFlags: CGEventFlags = [], mouseHeld = false, repeating: DispatchSourceTimer?
@@ -66,6 +68,7 @@ final class Hands {
     init(area: @escaping () -> CGRect, pid: pid_t? = nil, dry: Bool = false, pointerOnly: Bool = false) {
         self.area = area; self.pid = pid; self.dry = dry; self.pointerOnly = pointerOnly
         src = dry ? nil : CGEventSource(stateID: .hidSystemState)
+        unicodeSrc = dry ? nil : CGEventSource(stateID: .privateState)
         at = pid == nil && !dry ? CGEvent(source: nil)?.location ?? .zero : .zero
         src?.localEventsSuppressionInterval = 0
     }
@@ -301,33 +304,61 @@ final class Hands {
         default: break                        // noop, pause, answer: nothing for the hands
         }
     }
+    /// 优先通过无障碍 kAXSelectedTextAttribute 写入含非 ASCII（如中文）的文本，
+    /// 避免被当前激活的中文输入法（如 SCIM.ITABC 拼音）将 virtualKey 0 (A) 吞掉或转成拼音。
+    private func insertUnicodeViaAX(_ text: String) -> Bool {
+        let root: AXUIElement
+        if let pid {
+            root = AXUIElementCreateApplication(pid)
+        } else {
+            root = AXUIElementCreateSystemWide()
+        }
+        AXUIElementSetMessagingTimeout(root, 0.2)
+        var focusedRef: CFTypeRef?
+        guard AXUIElementCopyAttributeValue(root, kAXFocusedUIElementAttribute as CFString, &focusedRef) == .success,
+              let focusedRef, CFGetTypeID(focusedRef) == AXUIElementGetTypeID() else { return false }
+        let focused = focusedRef as! AXUIElement
+        if let pid {
+            var owner: pid_t = 0
+            guard AXUIElementGetPid(focused, &owner) == .success, owner == pid else { return false }
+        } else if pointerOnly {
+            guard DesktopGuard.permitsKeyboard(allow: allowedApps, protected: protectedWindows) else {
+                blockInput()
+                return false
+            }
+        }
+        var settable = DarwinBoolean(false)
+        guard AXUIElementIsAttributeSettable(focused, kAXSelectedTextAttribute as CFString, &settable) == .success,
+              settable.boolValue else { return false }
+        return AXUIElementSetAttributeValue(focused, kAXSelectedTextAttribute as CFString, text as CFString) == .success
+    }
     private func type(_ t: String) {
         for line in t.split(separator: "\n", omittingEmptySubsequences: false).enumerated() {
             guard inputCurrent else { rejected = true; return }
             if line.offset > 0 { tap(CGKeyCode(kVK_Return), []) }
-            if target != nil || pointerOnly {
-                // Local clients share the same composed-character path.
-                // Some AppKit text services discard or repeat multi-character input
-                // on a single virtual key. Keep a composed character intact
-                // on both halves of the same keypress.
-                for c in line.element {
-                    guard inputCurrent else { rejected = true; return }
-                    let scalars = Array(c.utf16)
-                    for down in [true, false] {
-                        let event = CGEvent(keyboardEventSource: nil, virtualKey: CGKeyCode(kVK_ANSI_A), keyDown: down)
-                        event?.flags = []
-                        event?.keyboardSetUnicodeString(stringLength: scalars.count, unicodeString: scalars)
-                        post(event)
-                    }
-                    gap(4)
-                }
+            let segment = String(line.element)
+            if segment.isEmpty { continue }
+            // 非 ASCII 文本（如中文）优先走无障碍直写，绕开中文输入法吞字；
+            // 不影响用户剪贴板，且在不支持 kAXSelectedTextAttribute 的控件上自动回退。
+            if segment.contains(where: { !$0.isASCII }), insertUnicodeViaAX(segment) {
+                gap(8)
                 continue
             }
-            var u = Array(line.element.utf16)[...]
-            while !u.isEmpty {
+            if rejected { return }
+            // 统一逐字符发送完整 UTF-16 grapheme，避免 batch 20 在 Keynote/PowerPoint
+            // 等富文本控件里丢字或乱序；使用私有事件源避免修饰键干扰。
+            // 注：macOS 上 kVK_ANSI_A 的键码正是 0，在中文输入法下仅作兜底路径。
+            for c in segment {
                 guard inputCurrent else { rejected = true; return }
-                var n = min(20, u.count); if n < u.count, UTF16.isLeadSurrogate(u[u.startIndex + n - 1]) { n -= 1 }; let c = Array(u.prefix(n)); u = u.dropFirst(n)
-                for down in [true, false] { let e = CGEvent(keyboardEventSource: src, virtualKey: 0, keyDown: down); e?.flags = []; if down { e?.keyboardSetUnicodeString(stringLength: c.count, unicodeString: c) }; post(e) }; gap(1) }
+                let scalars = Array(c.utf16)
+                for down in [true, false] {
+                    let event = CGEvent(keyboardEventSource: unicodeSrc ?? src, virtualKey: 0, keyDown: down)
+                    event?.flags = []
+                    event?.keyboardSetUnicodeString(stringLength: scalars.count, unicodeString: scalars)
+                    post(event)
+                }
+                gap(4)
+            }
         }
     }
     /// While the button is held: the pointer goes there in steps, as a drag.

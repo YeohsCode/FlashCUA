@@ -10,14 +10,15 @@ from pathlib import Path
 
 import session
 import wire
-from . import Delta, pointer
+from . import Delta
 from .rgb import RGBFrames
 
 retry_warmup = False
 
-# Like ninfer, batch the history resize and leave time for an input to be drawn.
-DEFAULTS = dict(full_keep=8, keep=[16, 64], full=32768, settle_ms=40, dump=False)
-PRIME_INTERVAL = 500
+# Batch the history resize for the local GPU. Live owns action scheduling.
+# Disable thinking by default for responsive local actions, and keep the
+# collapse window compact so prepare() builds the next cut before `full`.
+DEFAULTS = dict(effort="off", full_keep=4, keep=[12, 32], full=32768, dump=False)
 
 
 class Interrupted(Exception):
@@ -40,7 +41,7 @@ class Frames(RGBFrames):
 @asynccontextmanager
 async def client(argv):
     if argv or not os.environ.get("MLX_MODEL"):
-        raise ValueError("Set MLX_MODEL to a local Qwen4 MLX 4-bit directory")
+        raise ValueError("Set MLX_MODEL to a local Qwen4 MLX directory")
     path = Path(os.environ["MLX_MODEL"]).expanduser().resolve(strict=True)
     os.environ.update(HF_HUB_OFFLINE="1", TRANSFORMERS_OFFLINE="1")
 
@@ -59,6 +60,9 @@ async def client(argv):
 
 
 def bind(engine, options, previous=None):
+    if options.get("planner"):
+        from .mlx_planner import PlannerSession
+        return PlannerSession, Frames(engine)
     return Session, Frames(engine)
 
 
@@ -70,8 +74,8 @@ class Session(session.Session):
         self.prefixes = {}
         self.cancel = threading.Event()
         self.primed_view = None
-        self.wait_for_frame = -1
-        self.primed_at = 0.0
+        self._prefill_slot = "history"
+        self._prepare_cut = None
         super().__init__(engine, link, frames, {**DEFAULTS, **o})
 
     @classmethod
@@ -80,7 +84,8 @@ class Session(session.Session):
         # the three seconds covered by the upstream rolling warm-up frames.
         for w, h in sizes:
             frames.tokens(w, h)
-            settings = {**options, "sizes": [[w, h]], "max_tokens": 48, "effort": "off", "dump": False}
+            settings = {**options, "sizes": [[w, h]], "max_tokens": 48,
+                        "effort": options.get("effort", DEFAULTS["effort"]), "dump": False}
             s = cls(engine, quiet, frames, settings)
             try:
                 raw = bytes([128]) * (w * h * 3)
@@ -98,8 +103,6 @@ class Session(session.Session):
     def _settings(self):
         if int(self.o.get("max_tokens", 1500)) <= 1:
             raise ValueError("Live reserves max_tokens=1 for prefill")
-        # Keep the prompt and grammar in agreement, even after a live option update.
-        self.o.update(one=True, words=False, system=pointer.system(desktop=self.o.get("desktop") is True))
         super()._settings()
         if self.ctx.format != "qwen4" or self.ctx.pad != self.frames.engine.pad:
             raise ValueError("MLX requires Qwen4 chat and vision tokens")
@@ -116,26 +119,13 @@ class Session(session.Session):
         if "stop" in message:
             self.log.append(dict(stopped=t))
         super()._control(t, message)
-        if "did" in message:
-            self.need_at = session.now()
-
-    def fresh(self, f):
-        if not super().fresh(f):
-            return False
-        done = self.done_at.get(self.need)
-        return not self.after or done is None or f.t >= done + self.settle - 1
-
-    def _select_turn(self, f, t, fresh):
-        if f is not None and f.n <= self.wait_for_frame:
-            return False, None
-        return super()._select_turn(f, t, fresh)
 
     async def prime(self, f):
-        # The client sends timestamps even when the image is unchanged.
-        if f.view == self.primed_view or session.now() - self.primed_at < PRIME_INTERVAL:
+        # Timestamp-only frames have identical image tokens.
+        if f.view == self.primed_view:
             self.primed = f.n
             return
-        self.primed_view, self.primed_at = f.view, session.now()
+        self.primed_view = f.view
         await super().prime(f)
 
     async def _generate_turn(self, f, say, heard, small, t_turn):
@@ -155,9 +145,6 @@ class Session(session.Session):
             # Session.swift advances acknowledgements in order. Retire this
             # sequence number without completing or resending a partial event.
             if self.acts and not self.acts[-1][2]:
-                if '«type!"' in self.acts[-1][3] and self.latest:
-                    # A prefix of the text may already be visible in the app.
-                    self.wait_for_frame = self.latest.n
                 self.acts[-1][2:] = [True, ""]
                 if not self.closed:
                     self._send()
@@ -168,6 +155,27 @@ class Session(session.Session):
                 if f is not None:
                     self.used = f.n - 1
                 self.wake.set()
+
+    def _compact_history(self):
+        before = self.ctx.cut
+        super()._compact_history()
+        if self.ctx.cut != before:
+            prepared = self.prefixes.pop("prepare", None)
+            if prepared is not None and self._prepare_cut == self.ctx.cut:
+                self.prefixes["history"] = prepared
+            self._prepare_cut = None
+
+    async def prepare(self):
+        # Keep the next-cut cache separate from ahead()/shrink_ahead() so
+        # background progress on the future cut is never overwritten.
+        previous = self._prefill_slot
+        self._prefill_slot = "prepare"
+        try:
+            await super().prepare()
+        finally:
+            self._prefill_slot = previous
+        if self.next is not None:
+            self._prepare_cut = self.next[0]
 
     async def _request(self, ids, at, max_tokens):
         """Serve one prompt. Video and control traffic keep flowing during prefill."""
@@ -183,7 +191,7 @@ class Session(session.Session):
         # Prefixes for the *next* shrink must not evict the live stream.
         slot = "live"
         if prefill:
-            slot = "prime" if self.resting else "history"
+            slot = "prime" if self.resting else self._prefill_slot
         stream = self.engine.generate(
             ids, at, self.prefixes, slot, 0 if prefill else max_tokens,
             sample=dict(self.sample), never=self.never, effort=self.ctx.effort,

@@ -34,19 +34,15 @@ class LocalWeights(unittest.IsolatedAsyncioTestCase):
         from backends.mlx_model import RIL, identity
         import mlx.core as mx
 
-        def check_budget():
-            # Eight tokens leave two for the answer after six reasoning tokens.
-            gate = RIL(engine, True, 8)
+        def check_reasoning():
+            gate = RIL(engine, True)
             logits = mx.zeros((1, engine.vocab))
-            for _ in range(6):
+            for _ in range(130):
                 self.assertIs(gate(mx.array([0]), logits), logits)
-            constrained = gate(mx.array([0]), logits)
-            self.assertEqual(mx.argmax(constrained).item(), engine.mark)
-            self.assertEqual(mx.sum(mx.isfinite(constrained)).item(), 1)
             gate(mx.array([engine.mark]), logits)
             self.assertFalse(gate.thinking)
 
-        await asyncio.get_running_loop().run_in_executor(engine.worker, check_budget)
+        await asyncio.get_running_loop().run_in_executor(engine.worker, check_reasoning)
 
         for w, h in ((1280, 736), (1920, 1088), (1344, 896), (960, 544), (448, 256), (736, 1280)):
             f = session.Frame(0, 0, w, h, 0, "grid", (), 0, raw=bytes(3 * h * w))
@@ -54,9 +50,10 @@ class LocalWeights(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(patches.shape[0], 4 * len(s.frames.tokens(w, h)))
 
         for command in ("key!cmd,n", "key!return", "keydown!shift", "keyup!",
-                        "click!40,34,(shift,)", "scroll!-3,500,500,(ctrl,)", "click!1,2>key!cmd,n"):
+                        "click!40,34,(shift,)", "scroll!-3,500,500,(ctrl,)", "mousedown!1,2", "mouseup!"):
             with self.subTest(command=command):
-                self.assertFalse(xgr.GrammarMatcher(engine.grammar).accept_string(f"«{command}»"))
+                self.assertTrue(xgr.GrammarMatcher(engine.grammar).accept_string(f"«{command}»"))
+        self.assertFalse(xgr.GrammarMatcher(engine.grammar).accept_string("«click!1,2>key!cmd,n»"))
 
         # The grammar must accept Unicode text and reject a partial command.
         matcher = xgr.GrammarMatcher(engine.grammar)

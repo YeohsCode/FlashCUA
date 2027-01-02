@@ -36,6 +36,7 @@ def timings(log):
     keys = set("n frame t_cap got start p first end v tokens prompt cached cut est "
                "redo rtt clock offset utc_base_ms did done at ms prepared shrunk submitted stopped "
                "key_action pointer_action text_action token_limit "
+               "planner_ms planner_tokens guard_blocked out_of_bounds early_verify "
                "marked labelled matched ocr_ms proposal spoken reply_end final claimed unit intention captured lag_ms delivery_ms pending_ms queue_ms prefill_ms generate_ms non_spoken_steps kv cells "
                "chunks interrupted rejected executed duplicate voice sequence changed "
                "capture_count age_ms audio_ms confirm_ms gaps dropped slices step ax zoom_ms focus_ms focus_ok".split())
@@ -112,7 +113,8 @@ async def hear(run, s):
 async def main(run, argv, *, backend=None, wait_for_go=True, on_ready=None):
     name = (os.environ.get("LIVE_ENGINE", "vllm") if backend is None
             else getattr(backend, "__name__", "").removeprefix("backends."))
-    local = name in ("mlx", "minicpmo55")
+    uses_mlx_options = name in ("mlx", "owl")
+    local = uses_mlx_options or name == "minicpmo55"
     if local:
         os.environ.update(LIVE_LOOPBACK="1", LIVE_BIND="127.0.0.1", HF_HUB_OFFLINE="1",
                           TRANSFORMERS_OFFLINE="1")
@@ -146,10 +148,10 @@ async def main(run, argv, *, backend=None, wait_for_go=True, on_ready=None):
         await asyncio.sleep(0.1)
     t0 = time.time()
     async with backend.client(argv) as engine:
-        sizes = [tuple(x) for x in options(run, mlx=name == "mlx").get("sizes", [[1920, 1088]])]
+        sizes = [tuple(x) for x in options(run, mlx=uses_mlx_options).get("sizes", [[1920, 1088]])]
         while True:
             try:
-                opts = options(run, mlx=name == "mlx")
+                opts = options(run, mlx=uses_mlx_options)
                 cls, frames = backend.bind(engine, opts)
                 await cls.warm(engine, frames, sizes, opts, Quiet())
                 break
@@ -202,7 +204,7 @@ async def main(run, argv, *, backend=None, wait_for_go=True, on_ready=None):
                 continue
             k += 1
             reload_code(backend)
-            o = options(run, mlx=name == "mlx")
+            o = options(run, mlx=uses_mlx_options)
             # A client's runtime options must not turn on content logging.
             metrics_only = local and (name != "mlx" or o.get("dump") is not True)
             print(f"session {k}: round trip {link.rtt():.1f} ms" + ("" if local else f", options {o}"), flush=True)
