@@ -27,6 +27,8 @@
 | R15 | `c3099ab` 后台 Chrome（护栏/AX 改为绑定窗口作用域） | ~2 min（定位修复） | 3（可见） | — | — | — | — | **零 `GUARD blocked` 误杀**，前台 `com.openai.codex:80876` 与 `SCIM.ITABC` 零变化；暴露 `Live run` 漏接 `eyes.onBlind` 自动重捕 |
 | R16 | 后台 Chrome + `eyes.onBlind` 自动重捕 | 5 min | 64 | 5 / 412 | 3.24s / 8.22s | 3.36s / 8.39s | `shrunk=1` | **`FRONT_BEFORE=FRONT_AFTER=com.openai.codex:80876`**、**`4/4` 后台 `AX hints: 25 controls`**、**`4/4 json=ok`**；暴露 `WindowInput` 一刀切拒绝了 `key!`/`type!`（`32` 次报错） |
 | R17 | 后台 Chrome + `allowKeys` 放行安全快捷键与 `type!` | 5 min | 65（`delivered=2`） | 5 / 446 | 2.98s / 6.16s | 3.17s / 6.39s | `shrunk=1` | **`pointer navigation` 错误归零**、**`6/6 json=ok`**、`4/4` 后台 `AX hints: 25 controls`、拦截孤立 `keydown!ctrl,l` 与泄漏标签；第 `2` 步 `key!cmd,l` 后 Chrome 变为前台致 `inBackground` 护栏静默拒收后续 `63` 步（已在 `Session.swift` 补齐 `refused` 客户端日志记录） |
+| R18 | `Hands.swift` 后台 AX 原生动作（`tryAXClick` / `tryAXType`） | ~90s（定位修复） | 23（可见） | — | — | — | — | **`bg path=ax_focus` 穿透后台 Chrome**，首次将 **`"Shanghai monthly average temperature 2024 2025"`** 完整写入 Chrome 地址栏并由 Planner 确认；暴露后台 Chrome 丢弃 `postToPid` 的 `Return`（已补 `kAXConfirmAction`） |
+| R19 | `c533a9e`（`setActivationPolicy(.accessory)` + `kAXConfirmAction`） | ~60s（验证上屏） | 14（可见） | — | — | — | — | **`OVERLAY_ONSCREEN_WINDOWS=1`（`layer=1000, 2560×1330`）** 实锤虚拟光标面板已由 WindowServer 合成上屏；因起始时 Chrome 位于前台，`inBackground` 护栏按设计暂停投递；同时验证 Planner 自动输出结构化 `{"step": "...", "app": "com.microsoft.Excel"}` |
 
 ## 二、已确认并修复的通用问题
 
