@@ -425,7 +425,8 @@ class PlannerSession(mlx.Session):
                 self._bound_confirmed = True
                 print(f"[planner] BOUND confirmed -> {bid}", flush=True)
             else:
-                self._bound_confirmed = False
+                if not self._bound_confirmed or bid == self._bound_app:
+                    self._bound_confirmed = False
                 print(f"[planner] BOUND failed -> {bid} ({m.get('reason', '')})", flush=True)
         super()._control(t, m)
 
@@ -623,7 +624,7 @@ class PlannerSession(mlx.Session):
         if not (0 <= idx < len(self.step_apps)):
             return
         app = self.step_apps[idx]
-        if not app or app == self._bound_app:
+        if not app or app == self._bound_app or "." not in app:
             return
         if any(app.startswith(p) for p in self._blocked_prefixes):
             self.log.append(dict(guard_blocked=1, at=session.now()))

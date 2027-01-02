@@ -454,6 +454,9 @@ class PlannerTests(unittest.IsolatedAsyncioTestCase):
             self.assertTrue(s._should_block_program('«type!"https://example.com"»'))
             # After client confirms background Chrome binding, targeted actions are allowed.
             s._control(0, {"bound_window": "com.google.chrome", "bound_ok": True})
+            # Failed lookup for a non-bundle name must not drop confirmed binding.
+            s._control(0, {"bound_window": "google chrome", "bound_ok": False, "reason": "not_found"})
+            self.assertTrue(s._bound_confirmed)
             self.assertFalse(s._should_block_program('«type!"https://example.com"»'))
             self.assertFalse(s._should_block_program("«key!cmd,l»"))
             # AX hints query must target background Chrome, not foreground Codex.

@@ -96,14 +96,14 @@ import SwiftUI
                 return !active.isTerminated && WindowBinding.inBackground(active.processIdentifier)
             }
             let center = NSWorkspace.shared.notificationCenter
-            for name in [NSWorkspace.didActivateApplicationNotification, NSWorkspace.didTerminateApplicationNotification] {
-                center.addObserver(forName: name, object: nil, queue: .main) { [weak self] note in
-                    guard let app = note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication else { return }
-                    MainActor.assumeIsolated {
-                        guard let self, let active = self.boundApp, app == active, self.state != .off else { return }
-                        self.toggle()
-                        self.problem = "Paused. The target left the background."
-                    }
+            // 仅在目标应用真的退出时暂停；用户切到目标应用看一眼时不再把整个客户端强行 Paused，
+            // 而是由 hands.canPost() 暂时让出前台操作，切回其他窗口后自动恢复后台投递。
+            center.addObserver(forName: NSWorkspace.didTerminateApplicationNotification, object: nil, queue: .main) { [weak self] note in
+                guard let app = note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication else { return }
+                MainActor.assumeIsolated {
+                    guard let self, let active = self.boundApp, app == active, self.state != .off else { return }
+                    self.toggle()
+                    self.problem = "Paused. Target app closed."
                 }
             }
         }
@@ -380,9 +380,12 @@ import SwiftUI
                 return
             }
             var target = NSWorkspace.shared.runningApplications.first {
-                ($0.bundleIdentifier?.lowercased() ?? "") == lower && !$0.isTerminated && $0.activationPolicy == .regular
+                guard !$0.isTerminated && $0.activationPolicy == .regular else { return false }
+                let id = ($0.bundleIdentifier ?? "").lowercased()
+                let name = ($0.localizedName ?? "").lowercased()
+                return id == lower || name == lower
             }
-            if target == nil {
+            if target == nil && lower.contains(".") {
                 target = await WindowBinding.resolve(lower)
             }
             guard let app = target, !app.isTerminated,
@@ -465,13 +468,11 @@ import SwiftUI
     func say(_ t: String, at: Double = Clock.ms()) { guard !t.isEmpty else { return }; fresh = true; result = ""; words = t; session?.say(t, at: at); if session != nil { state = .working } }
     /// Typed: said at once, or as soon as it is connected (started, without the microphone, if it was paused).
     func send() {
-        if let boundApp {
-            guard !boundApp.isTerminated, WindowBinding.inBackground(boundApp.processIdentifier) else {
-                problem = "Paused. The target must be running in the background."
-                return
-            }
-            problem = ""
+        if let boundApp, boundApp.isTerminated {
+            problem = "Target app is not running."
+            return
         }
+        if problem.hasPrefix("Paused.") { problem = "" }
         let t = typed.trimmingCharacters(in: .whitespacesAndNewlines); typed = ""; guard !t.isEmpty else { return }; LiveApp.giveBackKeys()
         beginRequest()
         if session != nil { say(t) } else { pending = pending.map { $0 + "\n" + t } ?? t; result = ""; words = t; if state == .off { mic = false; toggle() } }
