@@ -56,6 +56,9 @@ final class Hands {
     private var at = CGPoint.zero, epoch = 0
     /// What keydown! and mousedown! hold down until keyup! and mouseup! (only touched on q). Dropping lets go of all of it.
     private var heldKeys: [(String, CGKeyCode)] = [], heldFlags: CGEventFlags = [], mouseHeld = false, repeating: DispatchSourceTimer?
+    // 仅在串行队列 q 上读写：缓存流式 type! 期间临时切出的原输入源，避免每字符反复切换输入法。
+    private var savedInputSource: TISInputSource?
+    private var asciiRestoreWork: DispatchWorkItem?
     private let lock = NSLock()
     /// The overlay: each step before it is carried out (on the main thread), with its places in global points and its text.
     var show: ((String, [CGPoint], String) -> Void)?
@@ -240,6 +243,8 @@ final class Hands {
         }
         if let local { prepareForInput(local); guard inputCurrent else { rejected = true; return } }
         guard case .event(let name, let a, let held) = s else { if case .text(let t) = s { tell("type", [], t); type(t) }; return }
+        // 遇到非文本动作（如 key!return、click!、done!）时立即恢复原输入源，避免影响快捷键或后续用户操作。
+        restoreInputSourceNow()
         let p = places(name, a); tell(name, p, label(name, a, held))
         if lead > 0, !p.isEmpty, Hands.pointing.contains(name) { gap(lead) }
         let user = keepPointer && Hands.restoring.contains(name) ? userPointer() : nil
@@ -334,10 +339,14 @@ final class Hands {
         if ok { FileHandle.standardError.write(Data("type path=ax\n".utf8)) }
         return ok
     }
-    /// 临时将系统输入源切换到 ASCII 键盘（如 ABC），避免激活中的中文拼音输入法
-    /// （如 SCIM.ITABC）把 CGEvent virtualKey 0 (A) 吞掉或转成拼音；执行完立即切回原输入源。
+    /// 在流式 type! 期间保持临时 ASCII 输入源（如 ABC），避免中文拼音输入法
+    /// （如 SCIM.ITABC）把 CGEvent virtualKey 0 (A) 吞掉或转成拼音。
+    /// 同一段文本只切换一次输入源；非文本动作、drop() 或空闲 250ms 后自动切回原输入源。
     /// Carbon TIS API 必须在主线程调用，因此用 DispatchQueue.main.sync 封装。
-    private func withASCIIInputSource(_ body: () -> Void) {
+    private func ensureASCIIInputSource() {
+        asciiRestoreWork?.cancel()
+        asciiRestoreWork = nil
+        if savedInputSource != nil { return }
         var original: TISInputSource?
         var switched = false
         func prepare() {
@@ -363,20 +372,32 @@ final class Hands {
                 FileHandle.standardError.write(Data("type path=tis_ascii\n".utf8))
             }
         }
-        func restore() {
-            if switched, let original {
-                _ = TISSelectInputSource(original)
-            }
-        }
         if Thread.isMainThread { prepare() } else { DispatchQueue.main.sync { prepare() } }
-        if switched { gap(60) }
-        defer {
-            if switched {
-                gap(30)
-                if Thread.isMainThread { restore() } else { DispatchQueue.main.sync { restore() } }
-            }
+        if switched {
+            savedInputSource = original
+            gap(60)
         }
-        body()
+    }
+    private func scheduleASCIIRestore() {
+        asciiRestoreWork?.cancel()
+        guard savedInputSource != nil else { return }
+        let work = DispatchWorkItem { [weak self] in
+            self?.restoreInputSourceNow()
+        }
+        asciiRestoreWork = work
+        q.asyncAfter(deadline: .now() + .milliseconds(250), execute: work)
+    }
+    private func restoreInputSourceNow() {
+        asciiRestoreWork?.cancel()
+        asciiRestoreWork = nil
+        guard let original = savedInputSource else { return }
+        savedInputSource = nil
+        gap(20)
+        if Thread.isMainThread {
+            _ = TISSelectInputSource(original)
+        } else {
+            DispatchQueue.main.sync { _ = TISSelectInputSource(original) }
+        }
     }
     private func type(_ t: String) {
         for line in t.split(separator: "\n", omittingEmptySubsequences: false).enumerated() {
@@ -386,26 +407,26 @@ final class Hands {
             if segment.isEmpty { continue }
             let hasUnicode = segment.contains(where: { !$0.isASCII })
             // 非 ASCII 文本（如中文）优先走无障碍直写，不碰用户剪贴板；
-            // 其余文本（含纯 ASCII 网址/英文在中文拼音输入法下被吃字的场景）统一在
-            // 主线程临时切到系统 ASCII 输入源再用私有事件源逐字符发送 Unicode，完后切回原输入源。
+            // 其余文本（含纯 ASCII 网址/英文在中文拼音输入法下被吃字的场景）在流式文本期间
+            // 复用临时切换好的 ASCII 输入源并用私有事件源逐字符发送 Unicode，结束后统一恢复。
             if hasUnicode, insertUnicodeViaAX(segment) {
                 gap(8)
                 continue
             }
             if rejected { return }
-            withASCIIInputSource {
-                for c in segment {
-                    guard inputCurrent else { rejected = true; return }
-                    let scalars = Array(c.utf16)
-                    for down in [true, false] {
-                        let event = CGEvent(keyboardEventSource: unicodeSrc ?? src, virtualKey: 0, keyDown: down)
-                        event?.flags = []
-                        event?.keyboardSetUnicodeString(stringLength: scalars.count, unicodeString: scalars)
-                        post(event)
-                    }
-                    gap(hasUnicode ? 6 : 4)
+            ensureASCIIInputSource()
+            for c in segment {
+                guard inputCurrent else { rejected = true; return }
+                let scalars = Array(c.utf16)
+                for down in [true, false] {
+                    let event = CGEvent(keyboardEventSource: unicodeSrc ?? src, virtualKey: 0, keyDown: down)
+                    event?.flags = []
+                    event?.keyboardSetUnicodeString(stringLength: scalars.count, unicodeString: scalars)
+                    post(event)
                 }
+                gap(hasUnicode ? 6 : 4)
             }
+            scheduleASCIIRestore()
         }
     }
     /// While the button is held: the pointer goes there in steps, as a drag.
@@ -438,7 +459,7 @@ final class Hands {
         t.resume(); repeating = t
     }
     /// Lets go of every key and button still held (on q).
-    private func letGo() { keyUp([]); if mouseHeld { mouse(.leftMouseUp, .left, 1, heldFlags); mouseHeld = false } }
+    private func letGo() { keyUp([]); if mouseHeld { mouse(.leftMouseUp, .left, 1, heldFlags); mouseHeld = false }; restoreInputSourceNow() }
     private func tap(_ k: CGKeyCode, _ f: CGEventFlags) { hold(f) { for down in [true, false] { let e = CGEvent(keyboardEventSource: src, virtualKey: k, keyDown: down); e?.flags = f; post(e); if down { gap(4) } } } }
     private static let modifierKeys: [(CGEventFlags, CGKeyCode)] = [(.maskControl, 59), (.maskAlternate, 58), (.maskShift, 56), (.maskCommand, 55), (.maskSecondaryFn, 63)]
     /// Modifiers go down before and up after, as keys of their own. With flags on the other key alone macOS goes on believing that they are held, for everything the user does next.

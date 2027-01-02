@@ -187,11 +187,10 @@ def _planner_prompt_verify(goal, steps, index, exit_reason, digest):
         "- NEVER attempt to solve, drag, click through, or bypass any CAPTCHA, slider, "
         "or human-verification challenge; if encountered, switch to another site/source.\n"
         "- Keep your internal reasoning very brief (at most 3 short sentences).\n"
-        "- Choose one status:\n"
-        "  * \"done\": EVERY requirement of the user goal is visibly complete.\n"
-        "  * \"continue\": ONLY if EVERY part of the current step is ALREADY visibly complete on screen. "
-        "If your note says anything in the current step still needs to be done, you MUST choose \"retry\".\n"
-        "  * \"retry\": the current step is NOT complete yet; include a concise tip in \"note\".\n"
+        "- Judge \"continue\" vs \"retry\" strictly against the CURRENT STEP ONLY (not the overall User goal):\n"
+        "  * \"done\": EVERY requirement of the overall User goal is visibly complete.\n"
+        "  * \"continue\": the CURRENT STEP is already visibly complete on screen — EVEN IF the overall User goal is NOT finished yet because Remaining steps are still pending. NEVER pick \"retry\" just because later steps remain.\n"
+        "  * \"retry\": the CURRENT STEP itself is NOT visibly complete yet; include a concise tip in \"note\".\n"
         "  * \"replan\": the remaining plan needs updating; supply \"next_steps\" (1-5 short steps).\n"
         "  * \"abort\": impossible or unsafe to continue.\n"
         "- Return ONLY valid JSON:\n"
@@ -444,7 +443,11 @@ class PlannerSession(mlx.Session):
         ms = session.now() - t0
         self.log.append(dict(planner_ms=ms, planner_tokens=tokens, at=session.now()))
         parsed = _extract_json(text)
-        print(f"[planner] ({effort}) {tokens} tok in {ms:.0f} ms (json={'ok' if parsed else 'missing'})", flush=True)
+        extra = ""
+        if parsed is None:
+            snippet = text[-120:].replace("\n", "\\n")
+            extra = f" tail={snippet!r}"
+        print(f"[planner] ({effort}) {tokens} tok in {ms:.0f} ms (json={'ok' if parsed else 'missing'}){extra}", flush=True)
         return parsed
 
     def _emit_final(self, frame, kind, note):
@@ -481,7 +484,7 @@ class PlannerSession(mlx.Session):
             frame,
             _planner_prompt_verify(self.goal, self.steps, self.step_index, exit_reason, self.step_digest),
         )
-        status = (data or {}).get("status", "retry")
+        status = str((data or {}).get("status", "retry")).strip().lower()
         note = str((data or {}).get("note", "")).strip()
         next_steps = (data or {}).get("next_steps") or []
         print(f"[planner] VERIFY step {self.step_index + 1}/{len(self.steps)} "

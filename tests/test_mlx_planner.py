@@ -255,6 +255,37 @@ class PlannerTests(unittest.IsolatedAsyncioTestCase):
         finally:
             s.closed = True
 
+    async def test_verify_prompt_separates_current_step_and_normalizes_status(self):
+        from backends.mlx_planner import _planner_prompt_verify
+        prompt = _planner_prompt_verify(
+            "Build report", ["Gather data", "Make chart"], 0, "done", ["click!1,1"]
+        )
+        self.assertIn("CURRENT STEP ONLY", prompt)
+        self.assertIn("NEVER pick \"retry\" just because later steps remain", prompt)
+        planner_replies = [
+            json.dumps({"steps": ["Gather data", "Make chart"]}),
+            json.dumps({"status": " Continue ", "note": "step 1 done", "next_steps": []}),
+            json.dumps({"status": "DONE", "note": "finished"}),
+        ]
+        executor_replies = ["done!»", "done!»"]
+        engine = FakeEngine(self.worker, planner_replies, executor_replies)
+        link = RecordingLink()
+        cls, frames = mlx.bind(engine, {"planner": True})
+        s = cls(engine, link, frames, {"planner": True, "small": []})
+        try:
+            f1 = session.Frame(1, 100, 64, 32, 0, "f1", (), 200, view=1, raw=bytes(6144))
+            f2 = session.Frame(2, 200, 64, 32, 0, "f2", (), 300, view=2, raw=bytes(6144))
+            s.latest = f1
+            s._say(0, 0, "Build report")
+            await s.turn(f1)
+            self.assertEqual(s.step_index, 1)
+            self.assertEqual(s.completed_steps, ["Gather data"])
+            s.latest = f2
+            await s.turn(f2)
+            self.assertTrue(s.resting)
+        finally:
+            s.closed = True
+
 
 if __name__ == "__main__":
     unittest.main()
