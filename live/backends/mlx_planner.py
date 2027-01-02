@@ -14,6 +14,7 @@ import asyncio
 import json
 import re
 import subprocess
+import sys
 import threading
 
 import session
@@ -214,6 +215,15 @@ def _planner_prompt_verify(goal, steps, index, exit_reason, digest):
     )
 
 
+def _platform_shortcut_hint():
+    if sys.platform == "darwin":
+        return (
+            "Platform is macOS: use cmd (not ctrl) for standard shortcuts "
+            "(cmd+c copy, cmd+v paste, cmd+a select all, cmd+s save, cmd+z undo, cmd+l address bar)."
+        )
+    return ""
+
+
 def _executor_instruction(goal, completed, steps, index, tip=""):
     total = max(1, len(steps))
     current = steps[index] if index < len(steps) else goal
@@ -229,6 +239,9 @@ def _executor_instruction(goal, completed, steps, index, tip=""):
         "Call «done!» as soon as the current step is visibly complete, "
         "or «fail!» if you are blocked.",
     ]
+    platform_hint = _platform_shortcut_hint()
+    if platform_hint:
+        parts.append(platform_hint)
     if tip:
         parts.append(f"Planner hint: {tip}")
     return "\n".join(parts)

@@ -318,6 +318,17 @@ class PlannerTests(unittest.IsolatedAsyncioTestCase):
         finally:
             s.closed = True
 
+    def test_executor_instruction_includes_macos_shortcut_hint(self):
+        from unittest import mock
+        from backends.mlx_planner import _executor_instruction
+        with mock.patch("backends.mlx_planner.sys.platform", "darwin"):
+            instr = _executor_instruction("Copy table", [], ["Copy table"], 0)
+            self.assertIn("cmd+c copy", instr)
+            self.assertIn("not ctrl", instr)
+        with mock.patch("backends.mlx_planner.sys.platform", "linux"):
+            instr = _executor_instruction("Copy table", [], ["Copy table"], 0)
+            self.assertNotIn("Platform is macOS", instr)
+
 
 if __name__ == "__main__":
     unittest.main()

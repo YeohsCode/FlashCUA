@@ -15,6 +15,10 @@
 | R5 | `Planner → Executor` v2 场景 A（3 页带图视觉杂志风 PPT） | 10 min | 110 | — | 3.21s / 7.32s | 4.05s / 9.08s | 正常 | `11` 次（中位 9.26s，`10/11 json=ok`），拦截 1 次 Codex `return` |
 | R6 | `Planner → Executor` v2 场景 B（上海过去一年平均气温 + Excel 折线图） | 10 min | 122 | — | 2.97s / 5.92s | 3.94s / 6.76s | 正常 | `10` 次（中位 9.14s，`9/10 json=ok`） |
 | R7 | `Planner → Executor` v3 场景 B 复测（`Hands.swift` 中文 AX 直写 + `_ProxyLink` 按 ID 去重 + 早停 + JSON 自动重试） | 10 min | 108 | — | 3.00s / 5.79s | **3.25s / 6.28s** | 正常 | `11` 次（中位 **6.91s**，`early_verify=[5]`，`oob=0`，`guard_blocked=0`） |
+| R8 | `b398b1c` 场景 B 复测（全文本 `withASCIIInputSource`） | 10 min | 104（实际 `acts=1`） | — | — | — | — | 主线程 `usleep` 未泵送 `RunLoop.main` 致 `DispatchQueue.main.sync` 死锁（已修复于 `c14cbe2`） |
+| R9 | `c14cbe2` 场景 B 复测（`RunLoop.main.run` 修复死锁） | 10 min | 128 | 9 / 1,120 | 2.94s / 6.00s | 3.15s / 6.07s | 单步未触 `cut` | `14` 次（中位 7.20s，`0` 泄漏），`6` ax + `142` `tis_ascii` 零死锁；收集到上海宝山 2024–2026 气温并主动避开 Cloudflare 验证 |
+| R10 | `2fda151` 场景 A 复测（流式批量 ASCII 输入源 + `VERIFY` 区分当前步） | 10 min | **140** | 10 / 1,204 | **2.85s** / 6.02s | **3.06s** / 6.24s | `shrunk=1` | `11` 次（中位 8.18s，`10/11 json=ok`），`txt=9 / tis_ascii=9`（1:1）；打开 PowerPoint 并输入中文标题，推进至 `step 3/6` |
+| R11 | `182f779` 场景 B 复测（JSON 末尾 `}` 闭合修复 + 增量重规划保留已完成步） | 10 min | **140** | 10 / 1,431 | 2.88s / 5.77s | 3.14s / 5.81s | `shrunk=1` | `12` 次（中位 7.36s，`11/12 json=ok`），`txt=5 / tis_ascii=5`（1:1）；`REPLAN (kept 2 done)` 保留进度并推进至 `step 5/6`，启动 Excel（暴露 `9` 次 `ctrl+c` 平台快捷键误用） |
 
 ## 二、已确认并修复的通用问题
 
@@ -25,10 +29,14 @@
 5. **Planner JSON 偶发缺失**：`_ask_planner` 在 `json=missing` 时自动以 `effort="off"` 重试 1 次；R7 中 `PLAN` 从缺失恢复至 `5.56s / 156 tok (json=ok)`，随后 `8/8 VERIFY` 一次通过。
 6. **macOS 中文拼音输入法 (`SCIM.ITABC`) 吞字**：`live/mac/Sources/Live/Hands.swift` 优先通过 `kAXSelectedTextAttribute` 直写非 ASCII 文本，其余文本（含纯 ASCII 网址/英文）统一在主线程临时切换至系统 ASCII 输入源（如 `ABC`）并使用 `.privateState` 事件源逐字符发送后切回原输入源（零剪贴板污染）。
 7. **防推理标签泄漏进 `type!`**：在 R7 中捕获 4 次 `«type!")</think>...»`（模型将思考独白漏入 `type!`），已在 `mlx_planner.py` 中直接拦截并记录 `guard_blocked`。
+8. **`Live run` CLI 主线程死锁修复**：`live/mac/Sources/Live/main.swift` 将 `usleep(20_000)` 改为 `RunLoop.main.run(until:)`，彻底消除 `DispatchQueue.main.sync` 切换输入源死锁（R9 实测 `148` 次 `type path=` 零死锁）。
+9. **流式 `type!` 批量输入源切换**：`Hands.swift` 在流式文本期间复用已切换的 ASCII 输入源，遇非文本动作、`drop()`/`letGo()` 或空闲 `250ms` 自动恢复原输入源。`tis_ascii` 切换次数从 R9 的 `142` 次降至 R10 **`9/9`**、R11 **`5/5`**（精确 1:1 对应 `type!` 次数），系统输入源结束后自动恢复为 `SCIM.ITABC`。
+10. **`VERIFY` 步骤语义与增量重规划**：`mlx_planner.py` 明确区分“当前步骤完成”与“整体目标完成”，补齐 JSON 末尾缺失的 `}`，并新增 `_replan_from_progress` 在连续 `retry` 耗尽时保留 `completed_steps`（R11 实锤 `REPLAN (kept 2 done)` 并推进至 `step 5/6`）。
+11. **macOS 快捷键平台提示词**：R11 中模型选定气温表后连续 9 次误发 `ctrl+c`（含 1 次 `keydown!ctrl,c`）。已按 `sys.platform == "darwin"` 动态注入 macOS `cmd` 快捷键提示，避免跨平台习惯导致复制失败。
 
 ## 三、待解决问题（诚实边界）
 
 - **端到端任务尚未在 10 分钟内完成交付**：两个开放任务（3 页带图杂志风 PPT、上海过去一年平均气温 Excel 折线图）均未在桌面保存最终文件。
-- **网页/富文本输入与点击定位**：R7 中即便在百度首页仍多次出现“点击搜索框后输入为空”（待验证本轮新增的“全文本 `withASCIIInputSource`”在 Safari/Chrome/Excel/PowerPoint 中的真实命中率）。
+- **网页/富文本输入与点击定位**：R9–R11 已证实中英文输入（百度/Chrome/Spotlight/PowerPoint）均可完整上屏；下一步主要瓶颈在跨平台快捷键习惯（已加入 macOS `cmd` 提示词待 R12 验证）、网页弹窗干扰及 Planner 对 `status` 与 `note` 偶发不一致的抖动。
 - **坐标体系**：仓库跨模型存在 `0..999`（Glimmer/DeepSeek）、`PIXELS`（Qwen4 帧像素 `0..1279, 0..735`，prompt 历史写 `1280x720`）、`0..1000`（GUI-Owl 适配器内换算）。Qwen4 偶发输出越界 Y 坐标（如 `778/967/971`），现已由 `mlx_planner` 拦截并反馈合法像素范围。
 - **隐私与日志**：未提交任何屏幕截图、密钥、用户文件或 `live/.run/` 私有日志。
