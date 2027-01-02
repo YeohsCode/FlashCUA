@@ -56,7 +56,9 @@ final class Hands {
     private var at = CGPoint.zero, epoch = 0
     /// What keydown! and mousedown! hold down until keyup! and mouseup! (only touched on q). Dropping lets go of all of it.
     private var heldKeys: [(String, CGKeyCode)] = [], heldFlags: CGEventFlags = [], mouseHeld = false, repeating: DispatchSourceTimer?
-    // 仅在串行队列 q 上读写：缓存流式 type! 期间临时切出的原输入源，避免每字符反复切换输入法。
+    // 安全阀：防止模型漏发 keyup! 造成孤立 keydown!（如 Return）每 33ms 无限连发。
+    private var holdSafety: DispatchWorkItem?
+    // 仅在串行队列 q 上读写：缓存桌面模式流式 type! 期间临时切出的原输入源，避免每字符反复切换输入法。
     private var savedInputSource: TISInputSource?
     private var asciiRestoreWork: DispatchWorkItem?
     private let lock = NSLock()
@@ -405,11 +407,26 @@ final class Hands {
             if line.offset > 0 { tap(CGKeyCode(kVK_Return), []) }
             let segment = String(line.element)
             if segment.isEmpty { continue }
+            // 后台窗口隔离模式（pid != nil）：严禁切换全局系统输入源 TISSelectInputSource，
+            // 也禁止在 AX 与 CGEvent 之间反复横跳，统一通过私有事件源 postToPid 直接投递 Unicode。
+            if pid != nil {
+                for c in segment {
+                    guard inputCurrent else { rejected = true; return }
+                    let scalars = Array(c.utf16)
+                    for down in [true, false] {
+                        let event = CGEvent(keyboardEventSource: unicodeSrc ?? src, virtualKey: 0, keyDown: down)
+                        event?.flags = []
+                        event?.keyboardSetUnicodeString(stringLength: scalars.count, unicodeString: scalars)
+                        post(event)
+                    }
+                    gap(4)
+                }
+                continue
+            }
             let hasUnicode = segment.contains(where: { !$0.isASCII })
-            // 非 ASCII 文本（如中文）优先走无障碍直写，不碰用户剪贴板；
-            // 其余文本（含纯 ASCII 网址/英文在中文拼音输入法下被吃字的场景）在流式文本期间
-            // 复用临时切换好的 ASCII 输入源并用私有事件源逐字符发送 Unicode，结束后统一恢复。
-            if hasUnicode, insertUnicodeViaAX(segment) {
+            // 桌面模式下仅在尚未进入 ASCII 会话时尝试无障碍直写中文，
+            // 避免中英混排流式输入（如 "上海2024..."）在 ax 与 tis_ascii 之间来回切换覆写文字。
+            if hasUnicode, savedInputSource == nil, insertUnicodeViaAX(segment) {
                 gap(8)
                 continue
             }
@@ -452,14 +469,20 @@ final class Hands {
         autorepeat()
     }
     /// As a real keyboard: the key pressed last repeats while it is held, after a short delay.
+    /// 最多自动按住 1.2s，防止漏发 keyup! 导致按键无限连发。
     private func autorepeat() {
-        repeating?.cancel(); repeating = nil; guard let c = heldKeys.last?.1 else { return }
+        repeating?.cancel(); repeating = nil
+        holdSafety?.cancel(); holdSafety = nil
+        guard let c = heldKeys.last?.1 else { return }
         let t = DispatchSource.makeTimerSource(queue: q); t.schedule(deadline: .now() + .milliseconds(300), repeating: .milliseconds(33))
         t.setEventHandler { [weak self] in guard let self else { return }; let e = CGEvent(keyboardEventSource: self.src, virtualKey: c, keyDown: true); e?.flags = self.heldFlags; e?.setIntegerValueField(.keyboardEventAutorepeat, value: 1); self.post(e) }
         t.resume(); repeating = t
+        let safety = DispatchWorkItem { [weak self] in self?.letGo() }
+        holdSafety = safety
+        q.asyncAfter(deadline: .now() + .milliseconds(1200), execute: safety)
     }
     /// Lets go of every key and button still held (on q).
-    private func letGo() { keyUp([]); if mouseHeld { mouse(.leftMouseUp, .left, 1, heldFlags); mouseHeld = false }; restoreInputSourceNow() }
+    private func letGo() { holdSafety?.cancel(); holdSafety = nil; keyUp([]); if mouseHeld { mouse(.leftMouseUp, .left, 1, heldFlags); mouseHeld = false }; restoreInputSourceNow() }
     private func tap(_ k: CGKeyCode, _ f: CGEventFlags) { hold(f) { for down in [true, false] { let e = CGEvent(keyboardEventSource: src, virtualKey: k, keyDown: down); e?.flags = f; post(e); if down { gap(4) } } } }
     private static let modifierKeys: [(CGEventFlags, CGKeyCode)] = [(.maskControl, 59), (.maskAlternate, 58), (.maskShift, 56), (.maskCommand, 55), (.maskSecondaryFn, 63)]
     /// Modifiers go down before and up after, as keys of their own. With flags on the other key alone macOS goes on believing that they are held, for everything the user does next.

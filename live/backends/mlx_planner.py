@@ -394,6 +394,18 @@ class PlannerSession(mlx.Session):
             self.log.append(dict(guard_blocked=1, at=session.now()))
             print("[planner] GUARD blocked leaked reasoning inside type!", flush=True)
             return True
+        if re.match(r"«\s*keydown!", program):
+            body = program.partition("«")[2].rpartition("»")[0].strip()
+            args = [a.strip().lower() for a in body.partition("!")[2].split(",") if a.strip()]
+            mods = {"cmd", "command", "ctrl", "control", "alt", "option", "shift", "fn", "super", "meta", "win"}
+            if any(a not in mods for a in args):
+                self._guard_notice = (
+                    "Blocked: standalone keydown! on a non-modifier key causes runaway repeat. "
+                    "Use key!... for single key presses."
+                )
+                self.log.append(dict(guard_blocked=1, at=session.now()))
+                print(f"[planner] GUARD blocked standalone {program[:40]!r}", flush=True)
+                return True
         oob = _out_of_bounds_point(program, self.units)
         if oob is not None:
             self._oob_streak += 1
@@ -410,8 +422,7 @@ class PlannerSession(mlx.Session):
         if _is_blocked_action(program, bundle, self._blocked_prefixes):
             self._guard_notice = (
                 f"Blocked: frontmost app ({bundle}) is protected. "
-                "Do not type or submit into it; press cmd+space or switch to "
-                "the target desktop app."
+                "Do not type or submit into it; switch to the target app window instead."
             )
             self.log.append(dict(guard_blocked=1, at=session.now()))
             print(f"[planner] GUARD blocked {program[:60]!r} in {bundle}", flush=True)

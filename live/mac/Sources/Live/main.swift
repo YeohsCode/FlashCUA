@@ -112,11 +112,56 @@ case "look":                                                  // capture alone: 
     let eyes = Eyes(); eyes.fps = Int(num("fps", 60)); let sem = DispatchSemaphore(value: 0); Task { do { try await eyes.start(window: opt("window").flatMap { pid_t($0) }) } catch { fail("capture: \(error)") }; sem.signal() }; sem.wait(); usleep(500_000); print("area", eyes.area)
     for _ in 0..<Int(num("ticks", 20)) { let t = Clock.ms(); if let f = eyes.look() { print(String(format: "picture is %.1f ms old, took %.2f ms, %d tiles, %d bytes", t - f.shown, Clock.ms() - t, f.tiles, f.payload.count)) } else { print("nothing yet") }; usleep(100_000) }
 
-case "run":                                                   // a session without any interface:  live run --relay host:port [--window pid] [--dry] --say "..." [--also "3.5:..."] --seconds 20 --log file
+case "run":                                                   // a session without the pill UI: prefer --window <PID|bundleID> (background postToPid + virtual cursor overlay).
     guard let relay = opt("relay") else { fail("--relay host:port") }
-    let eyes = Eyes(), pid = opt("window").flatMap { pid_t($0) }; let sem = DispatchSemaphore(value: 0)
-    Task { do { try await eyes.start(window: pid) } catch { fail("capture: \(error)") }; sem.signal() }; sem.wait(); usleep(300_000)
-    eyes.truth = opt("truth"); eyes.exactOnly = args.contains("--exact"); let hands = Hands(area: { eyes.area }, pid: args.contains("--hid") ? nil : pid, dry: args.contains("--dry")); let t0 = Clock.ms()
+    let useGlobalHID = args.contains("--hid")
+    if useGlobalHID && !args.contains("--allow-global-hid") {
+        fail("Refusing global --hid without --allow-global-hid. Use --window <PID|bundleID> to avoid stealing focus or mouse.")
+    }
+    let blockedPrefixes = ["com.openai.", "com.google.antigravity", "com.todesktop.230313mzl4w4u92", "com.microsoft.vscode", "dev.zed.zed", "com.apple.dt.xcode", "com.jetbrains.", "com.apple.terminal", "com.googlecode.iterm2", "dev.warp.warp", "com.mitchellh.ghostty", "com.apple.scripteditor2", "com.apple.systempreferences", "com.apple.keychainaccess"]
+    var targetApp: NSRunningApplication?
+    if let targetArg = opt("window") {
+        var resolved: NSRunningApplication?
+        let resolveSem = DispatchSemaphore(value: 0)
+        Task { @MainActor in
+            resolved = await WindowBinding.resolve(targetArg)
+            resolveSem.signal()
+        }
+        while resolveSem.wait(timeout: .now() + .milliseconds(10)) == .timedOut {
+            RunLoop.main.run(until: Date().addingTimeInterval(0.01))
+        }
+        guard let app = resolved, !app.isTerminated else { fail("could not resolve target window: \(targetArg)") }
+        let bid = app.bundleIdentifier?.lowercased() ?? ""
+        if blockedPrefixes.contains(where: { bid.hasPrefix($0) }) {
+            fail("refusing protected target app: \(bid)")
+        }
+        targetApp = app
+    }
+    let eyes = Eyes(), pid = useGlobalHID ? nil : targetApp?.processIdentifier
+    if !useGlobalHID && pid == nil && !args.contains("--dry") {
+        fail("Specify --window <PID|bundleID> (background mode) or --dry; global --hid requires --allow-global-hid.")
+    }
+    let sem = DispatchSemaphore(value: 0)
+    Task { do { try await eyes.start(window: pid) } catch { fail("capture: \(error)") }; sem.signal() }
+    while sem.wait(timeout: .now() + .milliseconds(10)) == .timedOut {
+        RunLoop.main.run(until: Date().addingTimeInterval(0.01))
+    }
+    RunLoop.main.run(until: Date().addingTimeInterval(0.3))
+    eyes.truth = opt("truth"); eyes.exactOnly = args.contains("--exact")
+    let hands = Hands(area: { eyes.area }, pid: pid, dry: args.contains("--dry"), pointerOnly: pid != nil)
+    if let targetApp {
+        hands.window = { [eyes] in eyes.window }
+        hands.canPost = { !targetApp.isTerminated && WindowBinding.inBackground(targetApp.processIdentifier) }
+        Eyes.agent = { hands.pointer }
+    }
+    if !args.contains("--no-overlay") && eyes.area.width > 1 {
+        MainActor.assumeIsolated {
+            Overlay.shared.cover(eyes.area)
+            Overlay.shared.working(true)
+            hands.show = { n, p, t in MainActor.assumeIsolated { Overlay.shared.act(n, p, t) } }
+        }
+    }
+    let t0 = Clock.ms()
     guard let s = Session(relay: relay, eyes: eyes, hands: hands) else { fail("could not connect") }
     print(String(format: "connected in %.0f ms, round trip %.1f ms", Clock.ms() - t0, s.rtt)); s.onClosed = { print("closed") }
     let early = args.contains("--until-done"); s.onAction = { n, text, fin in if fin { if early, text.contains("done!") { finished = finished ?? Clock.ms() } else { finished = nil }; print(String(format: "%7.0f  %d %@", Clock.ms() - t0, n, text)) } }
@@ -129,7 +174,52 @@ case "run":                                                   // a session witho
     }
     if let x = opt("lose"), let at = Double(x) { DispatchQueue.global().asyncAfter(deadline: .now() + at) { s.loseNext = true } }
     if let x = opt("also"), let k = x.firstIndex(of: ":"), let at = Double(x[..<k]) { let w = String(x[x.index(after: k)...]); DispatchQueue.global().asyncAfter(deadline: .now() + at) { s.say(w) } }
-    let over = Clock.ms() + num("seconds", 15) * 1e3; while Clock.ms() < over { RunLoop.main.run(until: Date().addingTimeInterval(0.02)); if let d = finished, Clock.ms() - d > 1500 { break } }; s.stop(); RunLoop.main.run(until: Date().addingTimeInterval(0.3)); if let f = opt("log") { save([["offset": s.offset, "rtt": s.bestRtt]] + s.snapshot(), f) }; s.close(); eyes.stop()
+    let over = Clock.ms() + num("seconds", 15) * 1e3; while Clock.ms() < over { RunLoop.main.run(until: Date().addingTimeInterval(0.02)); if let d = finished, Clock.ms() - d > 1500 { break } }; s.stop(); MainActor.assumeIsolated { Overlay.shared.reset() }; RunLoop.main.run(until: Date().addingTimeInterval(0.3)); if let f = opt("log") { save([["offset": s.offset, "rtt": s.bestRtt]] + s.snapshot(), f) }; s.close(); eyes.stop()
+
+case "bg-check":                                              // 无干扰后台自检：验证 postToPid 点击、中英混排输入、keydown! 超时释放，全程不抢鼠标和焦点。
+    let frontBefore = NSWorkspace.shared.frontmostApplication?.processIdentifier ?? 0
+    let mouseBefore = CGEvent(source: nil)?.location ?? .zero
+    guard let targetPid = opt("window").flatMap({ pid_t($0) }) else { fail("usage: live bg-check --window <pid> [--at x,y] [--text \"...\"]") }
+    guard let app = NSRunningApplication(processIdentifier: targetPid), !app.isTerminated else { fail("target pid not running") }
+    guard WindowBinding.inBackground(targetPid) else { fail("target window must stay in background") }
+    guard let win = WindowBinding.visible(targetPid).first else { fail("no visible window for pid \(targetPid)") }
+    let hands = Hands(area: { win.frame }, pid: targetPid, dry: false, pointerOnly: true)
+    hands.units = (1279, 735)
+    hands.window = { win }
+    hands.canPost = { !app.isTerminated && WindowBinding.inBackground(targetPid) }
+    if !args.contains("--no-overlay") {
+        MainActor.assumeIsolated {
+            Overlay.shared.cover(win.frame)
+            Overlay.shared.working(true)
+            hands.show = { n, p, t in MainActor.assumeIsolated { Overlay.shared.act(n, p, t) } }
+        }
+    }
+    let at = opt("at") ?? "640,360"
+    let text = opt("text") ?? "上海2024年平均气温 test"
+    let prog = "«click!\(at)>type!\"\(text)\">keydown!Return»"
+    var reader = RilReader()
+    var pending = 0
+    for step in reader.feed(Substring(prog)) {
+        pending += 1
+        hands.run(step, refused: {
+            DispatchQueue.main.async { pending -= 1 }
+        }) { _ in
+            DispatchQueue.main.async { pending -= 1 }
+        }
+    }
+    let deadline = Clock.ms() + 2600
+    while (pending > 0 || Clock.ms() < deadline - 1600) && Clock.ms() < deadline {
+        RunLoop.main.run(until: Date().addingTimeInterval(0.02))
+    }
+    // 等 holdSafety (1.2s) 触发释放，再核查鼠标位置与前台焦点是否零变化。
+    RunLoop.main.run(until: Date().addingTimeInterval(1.5))
+    let frontAfter = NSWorkspace.shared.frontmostApplication?.processIdentifier ?? 0
+    let mouseAfter = CGEvent(source: nil)?.location ?? .zero
+    let moved = hypot(mouseAfter.x - mouseBefore.x, mouseAfter.y - mouseBefore.y)
+    MainActor.assumeIsolated { Overlay.shared.reset() }
+    print(String(format: "bg-check pending=%d focusUnchanged=%@ mouseMovedPx=%.2f window=%u frame=%.0fx%.0f",
+                 pending, frontBefore == frontAfter ? "true" : "false", moved, win.id, win.frame.width, win.frame.height))
+    exit(frontBefore == frontAfter && moved < 0.5 ? 0 : 1)
 
 case "hear":                                                  // speech alone:  live hear [--file x.wav] [--seconds 10] [--limit 200] [--trace]
     let ears = Ears(); ears.limit = num("limit", 200); ears.trace = args.contains("--trace"); ears.onSentence = { t, last, end in print(String(format: "SENTENCE, %.0f ms after the last sound: %@", end - last, t)) }

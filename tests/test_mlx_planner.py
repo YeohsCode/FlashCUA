@@ -112,6 +112,9 @@ class PlannerTests(unittest.IsolatedAsyncioTestCase):
             self.assertTrue(s._should_block_program(leaked))
             self.assertEqual(sum(r.get("guard_blocked", 0) for r in s.log), 1)
             self.assertIn("reasoning tags", s._guard_notice)
+            self.assertTrue(s._should_block_program("«keydown!Return»"))
+            self.assertFalse(s._should_block_program("«keydown!shift»"))
+            self.assertEqual(sum(r.get("guard_blocked", 0) for r in s.log), 2)
         finally:
             s.closed = True
 

@@ -104,10 +104,14 @@ import SwiftUI
                 }
             }
         }
-        // the agent's own cursor and drawings (defaults: overlay, keep_pointer, lead ms, glide ms)
+        // 桌面与后台窗口模式均挂载独立虚拟光标叠加层（nonactivating + ignoresMouseEvents，不抢鼠标与焦点）。
+        Overlay.shared.glide = (d.object(forKey: "glide") as? Double ?? 120) / 1000
+        if d.object(forKey: "overlay") as? Bool ?? true {
+            hands.show = { n, p, t in MainActor.assumeIsolated { Overlay.shared.act(n, p, t) } }
+        }
         if testWindow == nil {
-            hands.keepPointer = d.object(forKey: "keep_pointer") as? Bool ?? true; hands.lead = d.object(forKey: "lead") as? Double ?? 0; Overlay.shared.glide = (d.object(forKey: "glide") as? Double ?? 120) / 1000
-            if d.object(forKey: "overlay") as? Bool ?? true { hands.show = { n, p, t in MainActor.assumeIsolated { Overlay.shared.act(n, p, t) } } }
+            hands.keepPointer = d.object(forKey: "keep_pointer") as? Bool ?? true
+            hands.lead = d.object(forKey: "lead") as? Double ?? 0
         }
         if testWindow != nil || hands.keepPointer { let h = hands!; Eyes.agent = { h.pointer } }
         ears.limit = UserDefaults.standard.object(forKey: "silence") as? Double ?? 200
@@ -187,7 +191,7 @@ import SwiftUI
         }
         guard running, state != .off, epoch == connectionEpoch else { return }
         if problem.hasPrefix("Allow Live under Privacy & Security: Screen Recording") { problem = "" }
-        if testWindow == nil { Overlay.shared.cover(eyes.area) }
+        Overlay.shared.cover(eyes.area)
         screenReady = true
         hear()
     }
@@ -239,7 +243,7 @@ import SwiftUI
                 do {
                     try await eyes.start(window: testWindow)
                     guard running, mine == seeTurn else { return }
-                    if testWindow == nil { Overlay.shared.cover(eyes.area) }
+                    Overlay.shared.cover(eyes.area)
                     if problem.hasPrefix("The screen") { problem = "" }
                     return
                 } catch {

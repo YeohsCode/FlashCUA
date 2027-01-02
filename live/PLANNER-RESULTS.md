@@ -20,6 +20,8 @@
 | R10 | `2fda151` 场景 A 复测（流式批量 ASCII 输入源 + `VERIFY` 区分当前步） | 10 min | **140** | 10 / 1,204 | **2.85s** / 6.02s | **3.06s** / 6.24s | `shrunk=1` | `11` 次（中位 8.18s，`10/11 json=ok`），`txt=9 / tis_ascii=9`（1:1）；打开 PowerPoint 并输入中文标题，推进至 `step 3/6` |
 | R11 | `182f779` 场景 B 复测（JSON 末尾 `}` 闭合修复 + 增量重规划保留已完成步） | 10 min | **140** | 10 / 1,431 | 2.88s / 5.77s | 3.14s / 5.81s | `shrunk=1` | `12` 次（中位 7.36s，`11/12 json=ok`），`txt=5 / tis_ascii=5`（1:1）；`REPLAN (kept 2 done)` 保留进度并推进至 `step 5/6`，启动 Excel（暴露 `9` 次 `ctrl+c` 平台快捷键误用） |
 | R12 | `cfcc6f5` 场景 B 复测（macOS `cmd` 快捷键平台提示词） | 10 min | 132 | 10 / 1,291 | **2.82s** / 6.26s | **3.03s** / 6.47s | `shrunk=1` | **`16/16 json=ok`**（中位 7.63s），**`ctrl=0, cmd=9`**，`txt=2 / tis_ascii=2`（1:1），`oob=0`，连续 3 次 `REPLAN (kept 2 done)`；卡在 Excel `Open recovered workbooks?` 横幅重复点击 `975,208`（`early_verify` 6 次） |
+| R13 | `5ea3567` 场景 B（只读 AX 辅助 + 防编造 + 重复点击避让，用户手动叫停） | ~7 min（中断） | — | — | — | — | — | 物理护栏拦截误入 `com.google.antigravity`；Chrome 触发 `4` 次 `AX hints attached: 25 controls`；`ctrl=0, cmd=27`；遇到 Google CAPTCHA 主动改用百度；暴露 `keydown!Return` 无超时连发及中英混排 `ax`/`tis_ascii` 交替覆写（已在后续 Codex 后台隔离路线修复） |
+| BG | 后台窗口隔离自检（`Live bg-check`：`postToPid` + `WindowBinding` + `Overlay` 独立虚拟光标） | ~5s | — | — | — | — | — | **`focusUnchanged=true`**、**`mouseMovedPx=0.00`**、**`inputSourceUnchanged=true`**、后台中英混排 `text=上海2024年平均气温 test` 100% 精确输入；默认拒绝全局 `--hid` |
 
 ## 二、已确认并修复的通用问题
 
@@ -35,6 +37,8 @@
 10. **`VERIFY` 步骤语义与增量重规划**：`mlx_planner.py` 明确区分“当前步骤完成”与“整体目标完成”，补齐 JSON 末尾缺失的 `}`，并新增 `_replan_from_progress` 在连续 `retry` 耗尽时保留 `completed_steps`（R11 实锤 `REPLAN (kept 2 done)` 并推进至 `step 5/6`）。
 11. **macOS 快捷键平台提示词**：R11 中模型选定气温表后连续 9 次误发 `ctrl+c`（含 1 次 `keydown!ctrl,c`）。已按 `sys.platform == "darwin"` 动态注入 macOS `cmd` 快捷键提示；R12 实测 **`ctrl=0, cmd=9`**，彻底消除误用。
 12. **防凭记忆编造数据与重复点击避让**：R12 暴露 Planner 在需要收集外部数据时直接内联了记忆中的月均气温数值，以及遇到 Excel 横幅弹窗时 6 次早停仍回到相同坐标 `975,208`；已在 `mlx_planner.py` 中补充通用约束（外部数据必须查证真实来源；重复无变化时改用不同控件或键盘操作）。
+13. **Codex 路线后台隔离与独立虚拟光标**：复用 `WindowBinding.swift`（`postToPid` + `windowNumber` + `CGEventSetWindowLocation` + `localKeyState`），在 `App.swift` 与 `main.swift` 的 `--window` 后台模式中默认挂载 `Overlay.shared` 独立虚拟光标（`.nonactivatingPanel` + `ignoresMouseEvents = true`）；CLI `run` 默认拒绝全局 `--hid`（需显式 `--allow-global-hid`）。
+14. **按键无限连发与混排覆写修复**：`Hands.swift` 的 `autorepeat()` 新增 `1.2s` 最大按住超时自动释放安全阀，`mlx_planner.py` 拦截孤立非修饰键 `keydown!`；`pid != nil` 后台模式下严禁调用 `TISSelectInputSource` 切全局输入源，统一用私有事件源 `postToPid` 投递中英混排文本（后台自检 `text=上海2024年平均气温 test` 完整精确、`focusUnchanged=true`、`mouseMovedPx=0.00`、`inputSourceUnchanged=true`）。
 
 ## 三、待解决问题（诚实边界）
 
