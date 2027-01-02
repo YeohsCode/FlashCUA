@@ -30,6 +30,7 @@
 | R18 | `Hands.swift` 后台 AX 原生动作（`tryAXClick` / `tryAXType`） | ~90s（定位修复） | 23（可见） | — | — | — | — | **`bg path=ax_focus` 穿透后台 Chrome**，首次将 **`"Shanghai monthly average temperature 2024 2025"`** 完整写入 Chrome 地址栏并由 Planner 确认；暴露后台 Chrome 丢弃 `postToPid` 的 `Return`（已补 `kAXConfirmAction`） |
 | R19 | `c533a9e`（`setActivationPolicy(.accessory)` + `kAXConfirmAction`） | ~60s（验证上屏） | 14（可见） | — | — | — | — | **`OVERLAY_ONSCREEN_WINDOWS=1`（`layer=1000, 2560×1330`）** 实锤虚拟光标面板已由 WindowServer 合成上屏；因起始时 Chrome 位于前台，`inBackground` 护栏按设计暂停投递；同时验证 Planner 自动输出结构化 `{"step": "...", "app": "com.microsoft.Excel"}` |
 | CDP | 轻量后台 Chrome CDP 通道（`live/backends/cdp.py` 独立回环实例 `127.0.0.1:9222`） | ~5s | — | — | — | — | — | 毫秒级后台 `Page.navigate` + `Runtime.evaluate` 读页；精确识别 Cloudflare `"Just a moment..."` 为 **`captcha=true`**；已启动实例导航 `example.com` 全程 **`focusUnchanged=true`**；临时实例退出清理完毕，未触碰用户个人 Chrome |
+| R20 | `7b0ae6f` 独立 CDP Chrome（`pid=5300`）+ 视频流 + 虚拟光标 + 动态切窗全流程 | 8 min | 98（`delivered=0`） | 10 / 692 | 3.42s / 6.75s | 3.52s / 7.09s | `shrunk=1` | **`[cdp] insert_text (12 chars)` + `[cdp] press_enter` 20s 完成百度搜索**，`7/7 page read` 成功，`8/9 json=ok`；卡在 `open -g -n` 致 `pid=5300` 位于前台、`94/98` 次非 CDP 点击/滚动被 `inBackground` 拒收，以及百度 `innerText` 前段被导航/热搜占据 |
 
 ## 二、已确认并修复的通用问题
 
@@ -52,6 +53,14 @@
     - `main.swift` 补齐 `eyes.onBlind` 自动重捕、`--window` 大小写不敏感匹配已运行进程、以及 `Session.swift` 记录 `refused` 拒收原因；
     - `Hands.swift` 新增 `allowKeys` 在 `--window` 后台模式放行安全单次快捷键与 `type!`（保留越界校验并继续拦截 `cmd+q/tab/space/h/m` 与孤立 `keydown!`）。
 16. **分层通道：接入轻量 Chrome CDP 后台客户端**：对标 Codex / Gemini / OpenCode 分层架构，新增 [cdp.py](file:///Users/andrewyeoh/Werk/projects/FlashCUA-mlx/live/backends/cdp.py)（仅允许 `127.0.0.1`/`localhost` 与 `http`/`https`，支持独立临时 profile `open -g -n` 启动，不碰用户个人 Chrome）并集成进 [mlx_planner.py](file:///Users/andrewyeoh/Werk/projects/FlashCUA-mlx/live/backends/mlx_planner.py)（支持 `{step, app, url}` 直接后台跳转、透明拦截 Chrome 的 URL / `insertText` / `Enter` / `Cmd+L`、`VERIFY` 自动读页文本及 Cloudflare/reCAPTCHA 识别告警）；`server.py` 白名单补充 `cdp_actions` 计数。
+
+## 三、R20 全流程实测卡点清单（CDP + 视频流）
+
+1. **启动前台化导致 `inBackground` 全拒（`94/98` 次）**：`open -g -n -a "Google Chrome"` 首次拉起 `pid=5300` 后仍成为前台应用；而网页内 `click!`、`scroll!`、`Escape` 仍走 `WindowBinding`/`postToPid`（受 `inBackground` 校验拦截），导致客户端 `acts=98, delivered=0`（仅 `cdp_actions=2` 实际抵达 Chrome）。**修法**：将 Chrome 内的 `click!` / `scroll!` / `Escape` 一并路由到 `CDPClient`（不依赖 `inBackground` 鼠标投递）。
+2. **弹窗关闭受阻（卡在 step 2 约 `6 min`）**：Google 翻译弹窗遮挡百度搜索结果，`6` 次 `VERIFY` 均要求点右上角 `X` 或按 `Escape`，但因卡点 1 均被拒收。
+3. **搜索结果正文信噪比低**：`read_page_text()` 取 `document.body.innerText[:1500]` 时，百度页面前段被导航栏与热搜榜（1–15）占满，真正的搜索结果与链接未进入 Planner 视野。**修法**：提取主内容区（如 `main` / `#content_left` / `article`）并附带前 8 条 `{text, href}` 链接供 Planner 直接 `CDP.navigate`。
+4. **重捕后客户端 stdout 动作日志中断**：`recaptured window com.google.chrome pid=5300` 后客户端 `onAction` 停止打印 stdout（服务端仍正常推进至 `98` 轮）。
+5. **跨应用切窗未触发**：因卡点 1–2 始终停留在浏览器 step 2，本轮未能进入 `bind_window -> com.microsoft.excel` 阶段，桌面无新增 `.xlsx`。
 
 ## 三、待解决问题（诚实边界）
 
