@@ -379,14 +379,14 @@ final class Hands {
             if segment.isEmpty { continue }
             let hasUnicode = segment.contains(where: { !$0.isASCII })
             // 非 ASCII 文本（如中文）优先走无障碍直写，不碰用户剪贴板；
-            // 若目标控件（如 Safari/WebKit 或部分富文本编辑器）不支持 AX 写入，
-            // 则临时切到系统 ASCII 输入源再用私有事件源逐字符发送 Unicode，完后切回原输入源。
+            // 其余文本（含纯 ASCII 网址/英文在中文拼音输入法下被吃字的场景）统一在
+            // 主线程临时切到系统 ASCII 输入源再用私有事件源逐字符发送 Unicode，完后切回原输入源。
             if hasUnicode, insertUnicodeViaAX(segment) {
                 gap(8)
                 continue
             }
             if rejected { return }
-            func sendChars() {
+            withASCIIInputSource {
                 for c in segment {
                     guard inputCurrent else { rejected = true; return }
                     let scalars = Array(c.utf16)
@@ -398,11 +398,6 @@ final class Hands {
                     }
                     gap(hasUnicode ? 6 : 4)
                 }
-            }
-            if hasUnicode {
-                withASCIIInputSource(sendChars)
-            } else {
-                sendChars()
             }
         }
     }

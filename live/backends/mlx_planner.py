@@ -319,6 +319,14 @@ class PlannerSession(mlx.Session):
         self._oob_streak = 0
 
     def _should_block_program(self, program):
+        if program.startswith("«type!") and ("</think>" in program or "<think>" in program):
+            self._guard_notice = (
+                "Blocked: malformed type! text contained reasoning tags. "
+                "Output only a clean RIL action with literal text to type."
+            )
+            self.log.append(dict(guard_blocked=1, at=session.now()))
+            print("[planner] GUARD blocked leaked reasoning inside type!", flush=True)
+            return True
         oob = _out_of_bounds_point(program, self.units)
         if oob is not None:
             self._oob_streak += 1

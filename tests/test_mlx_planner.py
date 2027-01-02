@@ -97,6 +97,19 @@ class PlannerTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(_is_blocked_action("«key!cmd,tab»", "com.openai.chat", DEFAULT_BLOCKED_PREFIXES))
         self.assertFalse(_is_blocked_action('«type!"hello"»', "com.microsoft.powerpoint", DEFAULT_BLOCKED_PREFIXES))
 
+    async def test_blocks_leaked_reasoning_in_type_action(self):
+        engine = FakeEngine(self.worker, [], [])
+        link = RecordingLink()
+        cls, frames = mlx.bind(engine, {"planner": True})
+        s = cls(engine, link, frames, {"planner": True, "small": [], "frontmost_fn": lambda: "com.apple.Safari"})
+        try:
+            leaked = '«type!")</think>I see the Baidu homepage."»'
+            self.assertTrue(s._should_block_program(leaked))
+            self.assertEqual(sum(r.get("guard_blocked", 0) for r in s.log), 1)
+            self.assertIn("reasoning tags", s._guard_notice)
+        finally:
+            s.closed = True
+
     def test_blocks_out_of_bounds_coordinates_and_early_verifies_repeats(self):
         from backends.mlx_planner import _out_of_bounds_point
         import server
