@@ -12,6 +12,7 @@ Enabled only when options["planner"] is truthy; default mlx.Session is unchanged
 
 import asyncio
 import json
+import os
 import re
 import subprocess
 import sys
@@ -21,6 +22,7 @@ from pathlib import Path
 import session
 import wire
 from . import Delta, mlx
+from .cdp import CDPClient, DEFAULT_CDP_URL, is_safe_nav_url, normalize_url_candidate
 
 MAX_STEPS = 8
 MAX_STEP_TURNS = 16
@@ -186,22 +188,28 @@ def _out_of_bounds_point(program, units):
 
 
 def _parse_plan_steps(raw_steps):
-    """Accept either plain step strings or {"step": "...", "app": "bundle.id"} dicts."""
+    """Accept plain step strings or {"step": "...", "app": "bundle.id", "url": "https://..."} dicts."""
     steps = []
     apps = []
+    urls = []
     for item in (raw_steps or []):
         if isinstance(item, str) and item.strip():
             steps.append(item.strip())
             apps.append("")
+            urls.append("")
         elif isinstance(item, dict):
             text = str(item.get("step", "")).strip()
             app = str(item.get("app", "")).strip().lower()
+            url = str(item.get("url", "")).strip()
+            if url and not is_safe_nav_url(url):
+                url = ""
             if text:
                 steps.append(text)
                 apps.append(app)
+                urls.append(url)
         if len(steps) >= MAX_STEPS:
             break
-    return steps, apps
+    return steps, apps, urls
 
 
 def _planner_prompt_plan(goal):
@@ -215,7 +223,8 @@ def _planner_prompt_plan(goal):
         "- Optionally include each step's macOS bundle ID so the client can bind that "
         "app's window in the background without stealing focus: "
         "{\"steps\": [{\"step\": \"...\", \"app\": \"com.example.app\"}]}. "
-        "Leave \"app\" empty if unsure.\n"
+        "Leave \"app\" empty if unsure. When a Chrome step navigates directly to a webpage, "
+        "you may also include \"url\": \"https://...\" so CDP opens it in the background.\n"
         "- NEVER delegate, type into, or send the task to any AI assistant, chat app, "
         "IDE, code editor, or coding agent.\n"
         "- Never open Terminal, shells, or run scripts.\n"
@@ -265,7 +274,7 @@ def _read_ax_hints(units, blocked_prefixes, limit=25, target_app=None):
         return []
 
 
-def _planner_prompt_verify(goal, steps, index, exit_reason, digest, ax_controls=None):
+def _planner_prompt_verify(goal, steps, index, exit_reason, digest, ax_controls=None, page_info=None):
     done = steps[:index]
     current = steps[index] if index < len(steps) else "(none)"
     remaining = steps[index + 1:]
@@ -278,6 +287,14 @@ def _planner_prompt_verify(goal, steps, index, exit_reason, digest, ax_controls=
             f"{compact}\n"
             "If one of these controls matches the stuck target, mention its exact label and "
             "pixel coordinates in \"note\"."
+        )
+    page_block = ""
+    if page_info:
+        warn = "\nWARNING: Page appears to contain a CAPTCHA / human-verification check. Do NOT solve or bypass it; switch to another site/source." if page_info.get("captcha") else ""
+        page_block = (
+            f"\nActive browser page (read via CDP): url={page_info.get('url', '')} "
+            f"title={page_info.get('title', '')}\n"
+            f"Visible text excerpt:\n{str(page_info.get('text', ''))[:1200]}{warn}"
         )
     return (
         "You are verifying progress on a desktop GUI task from the latest screenshot.\n"
@@ -306,7 +323,7 @@ def _planner_prompt_verify(goal, steps, index, exit_reason, digest, ax_controls=
         f"Current step ({index + 1}/{len(steps)}): {current}\n"
         f"Remaining steps: {json.dumps(remaining, ensure_ascii=False)}\n"
         f"Executor stopped because: {exit_reason}\n"
-        f"Recent executor actions: {history_text}{controls_block}"
+        f"Recent executor actions: {history_text}{controls_block}{page_block}"
     )
 
 
@@ -389,8 +406,11 @@ class PlannerSession(mlx.Session):
         self.goal = ""
         self.steps = []
         self.step_apps = []
+        self.step_urls = []
         self._bound_app = ""
         self._bound_confirmed = False
+        self._cdp_ready = False
+        self._cdp_tasks = set()
         self.step_index = 0
         self.completed_steps = []
         self.step_tip = ""
@@ -410,6 +430,12 @@ class PlannerSession(mlx.Session):
         )
         self._frontmost_fn = o.get("frontmost_fn", _frontmost_bundle)
         self._ax_hints_fn = o.get("ax_hints_fn", _read_ax_hints)
+        if "cdp_client" in o:
+            self._cdp = o["cdp_client"]
+        elif o.get("cdp", True):
+            self._cdp = CDPClient(o.get("cdp_url") or os.environ.get("LIVE_CDP_URL", DEFAULT_CDP_URL))
+        else:
+            self._cdp = None
         self.max_step_turns = int(o.get("max_step_turns", MAX_STEP_TURNS))
         self.max_step_retries = int(o.get("max_step_retries", MAX_STEP_RETRIES))
         self.max_replans = int(o.get("max_replans", MAX_REPLANS))
@@ -436,6 +462,7 @@ class PlannerSession(mlx.Session):
             self.goal = cleaned
             self.steps = []
             self.step_apps = []
+            self.step_urls = []
             self.step_index = 0
             self.completed_steps = []
             self.step_tip = ""
@@ -453,6 +480,66 @@ class PlannerSession(mlx.Session):
         self._repeat_no_change = 0
         self._same_action_streak = 0
         self._oob_streak = 0
+
+    def _cdp_active_for_chrome(self):
+        return bool(self._cdp and self._cdp_ready and self._bound_app == "com.google.chrome")
+
+    def _refresh_cdp_status(self):
+        if not self._cdp:
+            self._cdp_ready = False
+            return False
+        try:
+            self._cdp_ready = bool(self._cdp.available())
+        except Exception:
+            self._cdp_ready = False
+        return self._cdp_ready
+
+    def _schedule_cdp(self, coro, label):
+        task = self.loop.create_task(coro)
+        self._cdp_tasks.add(task)
+
+        def _done(t):
+            self._cdp_tasks.discard(t)
+            try:
+                t.result()
+                self.log.append(dict(cdp_actions=1, at=session.now()))
+                print(f"[cdp] {label}", flush=True)
+            except Exception as exc:
+                print(f"[cdp] {label} failed: {exc}", flush=True)
+
+        task.add_done_callback(_done)
+
+    def _maybe_intercept_via_cdp(self, program):
+        """Route Chrome URL navigation, Enter, and Cmd+L through CDP when active."""
+        if not self._cdp_active_for_chrome():
+            return False
+        body = program.partition("«")[2].rpartition("»")[0].strip()
+        op, sep, args = body.partition("!")
+        if not sep:
+            return False
+        if op == "type":
+            raw = args.strip()
+            if len(raw) >= 2 and raw[0] == '"' and raw[-1] == '"':
+                try:
+                    raw = json.loads(raw)
+                except ValueError:
+                    raw = raw[1:-1]
+            url = normalize_url_candidate(raw)
+            if url:
+                self._schedule_cdp(self._cdp.navigate(url), f"navigate {url}")
+                return True
+            if raw:
+                self._schedule_cdp(self._cdp.insert_text(raw), f"insert_text ({len(raw)} chars)")
+                return True
+        elif op == "key":
+            norm = re.sub(r"\s+", "", args.lower())
+            if norm in ("return", "enter"):
+                self._schedule_cdp(self._cdp.press_enter(), "press_enter")
+                return True
+            if norm in ("cmd,l", "command,l"):
+                # Direct CDP navigation replaces Cmd+L without pulling Chrome to front.
+                return True
+        return False
 
     def _should_block_program(self, program):
         if program.startswith("«type!") and ("</think>" in program or "<think>" in program):
@@ -500,6 +587,8 @@ class PlannerSession(mlx.Session):
             )
             self.log.append(dict(guard_blocked=1, at=session.now()))
             print(f"[planner] GUARD blocked {program[:60]!r} in {bundle}", flush=True)
+            return True
+        if self._maybe_intercept_via_cdp(program):
             return True
         return False
 
@@ -619,20 +708,23 @@ class PlannerSession(mlx.Session):
         print(f"[planner] FINAL {kind}: {note}", flush=True)
 
     def _maybe_bind_window(self, index=None):
-        """Request background WindowBinding switch when the active step specifies an allowed app."""
+        """Request background WindowBinding switch and optional CDP navigation for the active step."""
         idx = self.step_index if index is None else index
         if not (0 <= idx < len(self.step_apps)):
             return
         app = self.step_apps[idx]
-        if not app or app == self._bound_app or "." not in app:
-            return
-        if any(app.startswith(p) for p in self._blocked_prefixes):
-            self.log.append(dict(guard_blocked=1, at=session.now()))
-            print(f"[planner] GUARD blocked bind_window to protected app {app}", flush=True)
-            return
-        self._bound_app = app
-        self._real_link.send(wire.LOG, wire.ctrl(bind_window=app))
-        print(f"[planner] BIND_WINDOW -> {app} (step {idx + 1}/{len(self.steps)})", flush=True)
+        if app and app != self._bound_app and "." in app:
+            if any(app.startswith(p) for p in self._blocked_prefixes):
+                self.log.append(dict(guard_blocked=1, at=session.now()))
+                print(f"[planner] GUARD blocked bind_window to protected app {app}", flush=True)
+                return
+            self._bound_app = app
+            self._real_link.send(wire.LOG, wire.ctrl(bind_window=app))
+            print(f"[planner] BIND_WINDOW -> {app} (step {idx + 1}/{len(self.steps)})", flush=True)
+        url = self.step_urls[idx] if 0 <= idx < len(self.step_urls) else ""
+        if url and (not app or app == "com.google.chrome" or self._bound_app == "com.google.chrome"):
+            if self._refresh_cdp_status():
+                self._schedule_cdp(self._cdp.navigate(url), f"step_navigate {url}")
 
     async def _replan_from_progress(self, frame, reason):
         """Replan remaining work from the current screenshot while keeping completed steps."""
@@ -646,12 +738,15 @@ class PlannerSession(mlx.Session):
         )
         data = await self._ask_planner(frame, prompt)
         raw_steps = data.get("steps") if isinstance(data, dict) else None
-        cleaned, cleaned_apps = _parse_plan_steps(raw_steps)
+        cleaned, cleaned_apps, cleaned_urls = _parse_plan_steps(raw_steps)
         if not cleaned:
             await self._plan_initial(frame)
             return
         self.steps = self.completed_steps + cleaned
-        self.step_apps = (self.step_apps[:len(self.completed_steps)] + [""] * max(0, len(self.completed_steps) - len(self.step_apps))) + cleaned_apps
+        pad = [""] * max(0, len(self.completed_steps) - len(self.step_apps))
+        self.step_apps = (self.step_apps[:len(self.completed_steps)] + pad) + cleaned_apps
+        upad = [""] * max(0, len(self.completed_steps) - len(self.step_urls))
+        self.step_urls = (self.step_urls[:len(self.completed_steps)] + upad) + cleaned_urls
         self.step_index = len(self.completed_steps)
         self.step_tip = reason
         self._reset_executor_context()
@@ -661,21 +756,30 @@ class PlannerSession(mlx.Session):
     async def _plan_initial(self, frame):
         data = await self._ask_planner(frame, _planner_prompt_plan(self.goal))
         raw_steps = data.get("steps") if isinstance(data, dict) else None
-        steps, apps = _parse_plan_steps(raw_steps)
+        steps, apps, urls = _parse_plan_steps(raw_steps)
         if not steps:
-            steps, apps = [self.goal], [""]
+            steps, apps, urls = [self.goal], [""], [""]
         self.steps = steps
         self.step_apps = apps
+        self.step_urls = urls
         self.step_index = 0
         self.completed_steps = []
         self.step_tip = ""
         self.needs_plan = False
         self._reset_executor_context()
+        self._refresh_cdp_status()
         self._maybe_bind_window()
         print(f"[planner] PLAN ({len(steps)} steps): {steps}", flush=True)
 
     async def _verify_step(self, frame, exit_reason):
         ax_controls = []
+        page_info = None
+        if self._bound_app == "com.google.chrome" and self._refresh_cdp_status():
+            try:
+                page_info = await self._cdp.read_page_text(max_chars=1500)
+                print(f"[cdp] page read: {page_info.get('url', '')} captcha={page_info.get('captcha')}", flush=True)
+            except Exception as exc:
+                print(f"[cdp] page read failed: {exc}", flush=True)
         if exit_reason in ("repeated_no_change", "repeated_same_action", "turn_budget"):
             target_app = self._bound_app if self._bound_confirmed and self._bound_app else None
             bundle = target_app or self._frontmost_fn()
@@ -694,7 +798,8 @@ class PlannerSession(mlx.Session):
         data = await self._ask_planner(
             frame,
             _planner_prompt_verify(
-                self.goal, self.steps, self.step_index, exit_reason, self.step_digest, ax_controls=ax_controls
+                self.goal, self.steps, self.step_index, exit_reason, self.step_digest,
+                ax_controls=ax_controls, page_info=page_info,
             ),
         )
         status = str((data or {}).get("status", "retry")).strip().lower()
@@ -729,13 +834,15 @@ class PlannerSession(mlx.Session):
                 self._emit_final(frame, "fail", note or "Max replans reached.")
                 return
             self.replans += 1
-            cleaned, cleaned_apps = _parse_plan_steps(next_steps)
+            cleaned, cleaned_apps, cleaned_urls = _parse_plan_steps(next_steps)
             if cleaned:
                 if exit_reason == "done" and self.step_index < len(self.steps):
                     self.completed_steps.append(self.steps[self.step_index])
                 kept_apps = self.step_apps[:len(self.completed_steps)] + [""] * max(0, len(self.completed_steps) - len(self.step_apps))
+                kept_urls = self.step_urls[:len(self.completed_steps)] + [""] * max(0, len(self.completed_steps) - len(self.step_urls))
                 self.steps = self.completed_steps + cleaned
                 self.step_apps = kept_apps + cleaned_apps
+                self.step_urls = kept_urls + cleaned_urls
                 self.step_index = len(self.completed_steps)
             self.step_retries = 0
             self.step_tip = note

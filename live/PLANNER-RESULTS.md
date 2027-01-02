@@ -29,6 +29,7 @@
 | R17 | 后台 Chrome + `allowKeys` 放行安全快捷键与 `type!` | 5 min | 65（`delivered=2`） | 5 / 446 | 2.98s / 6.16s | 3.17s / 6.39s | `shrunk=1` | **`pointer navigation` 错误归零**、**`6/6 json=ok`**、`4/4` 后台 `AX hints: 25 controls`、拦截孤立 `keydown!ctrl,l` 与泄漏标签；第 `2` 步 `key!cmd,l` 后 Chrome 变为前台致 `inBackground` 护栏静默拒收后续 `63` 步（已在 `Session.swift` 补齐 `refused` 客户端日志记录） |
 | R18 | `Hands.swift` 后台 AX 原生动作（`tryAXClick` / `tryAXType`） | ~90s（定位修复） | 23（可见） | — | — | — | — | **`bg path=ax_focus` 穿透后台 Chrome**，首次将 **`"Shanghai monthly average temperature 2024 2025"`** 完整写入 Chrome 地址栏并由 Planner 确认；暴露后台 Chrome 丢弃 `postToPid` 的 `Return`（已补 `kAXConfirmAction`） |
 | R19 | `c533a9e`（`setActivationPolicy(.accessory)` + `kAXConfirmAction`） | ~60s（验证上屏） | 14（可见） | — | — | — | — | **`OVERLAY_ONSCREEN_WINDOWS=1`（`layer=1000, 2560×1330`）** 实锤虚拟光标面板已由 WindowServer 合成上屏；因起始时 Chrome 位于前台，`inBackground` 护栏按设计暂停投递；同时验证 Planner 自动输出结构化 `{"step": "...", "app": "com.microsoft.Excel"}` |
+| CDP | 轻量后台 Chrome CDP 通道（`live/backends/cdp.py` 独立回环实例 `127.0.0.1:9222`） | ~5s | — | — | — | — | — | 毫秒级后台 `Page.navigate` + `Runtime.evaluate` 读页；精确识别 Cloudflare `"Just a moment..."` 为 **`captcha=true`**；已启动实例导航 `example.com` 全程 **`focusUnchanged=true`**；临时实例退出清理完毕，未触碰用户个人 Chrome |
 
 ## 二、已确认并修复的通用问题
 
@@ -50,6 +51,7 @@
     - `mlx_planner.py` 接收客户端 `bound_window`/`bound_ok` 确认后，护栏校验与 `Live ax --app <bundleID>` 均仅面向后台绑定目标本身，不再受用户前台 Codex/Antigravity 窗口影响（R16 全程 5 分钟 `FRONT_BEFORE=FRONT_AFTER=com.openai.codex:80876`、`4/4` 次直读后台 Chrome `25` 个控件）；
     - `main.swift` 补齐 `eyes.onBlind` 自动重捕、`--window` 大小写不敏感匹配已运行进程、以及 `Session.swift` 记录 `refused` 拒收原因；
     - `Hands.swift` 新增 `allowKeys` 在 `--window` 后台模式放行安全单次快捷键与 `type!`（保留越界校验并继续拦截 `cmd+q/tab/space/h/m` 与孤立 `keydown!`）。
+16. **分层通道：接入轻量 Chrome CDP 后台客户端**：对标 Codex / Gemini / OpenCode 分层架构，新增 [cdp.py](file:///Users/andrewyeoh/Werk/projects/FlashCUA-mlx/live/backends/cdp.py)（仅允许 `127.0.0.1`/`localhost` 与 `http`/`https`，支持独立临时 profile `open -g -n` 启动，不碰用户个人 Chrome）并集成进 [mlx_planner.py](file:///Users/andrewyeoh/Werk/projects/FlashCUA-mlx/live/backends/mlx_planner.py)（支持 `{step, app, url}` 直接后台跳转、透明拦截 Chrome 的 URL / `insertText` / `Enter` / `Cmd+L`、`VERIFY` 自动读页文本及 Cloudflare/reCAPTCHA 识别告警）；`server.py` 白名单补充 `cdp_actions` 计数。
 
 ## 三、待解决问题（诚实边界）
 
