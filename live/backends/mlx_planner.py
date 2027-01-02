@@ -28,6 +28,8 @@ MAX_PLANNER_TOKENS = 1024
 MAX_ACTION_DIGEST = 8
 REPEAT_DISTANCE = 8
 EARLY_VERIFY_REPEATS = 4
+EARLY_VERIFY_SAME_ACTION = 5
+EARLY_VERIFY_OOB = 3
 # Default protected bundles: prevent Executor from typing or pressing Enter
 # into AI assistants, IDEs, terminals, or sensitive system surfaces.
 DEFAULT_BLOCKED_PREFIXES = (
@@ -161,6 +163,8 @@ def _planner_prompt_plan(goal):
         "- Keep each step small enough to finish in roughly 5-15 GUI actions.\n"
         "- If the user asks for external data, web info, or images, include explicit "
         "steps to gather/save/insert them with normal desktop apps.\n"
+        "- NEVER attempt to solve, drag, click through, or bypass any CAPTCHA, slider, "
+        "or human-verification challenge; if encountered, switch to another site/source.\n"
         "- Keep your internal reasoning very brief (at most 3 short sentences).\n"
         "- Return ONLY valid JSON: {\"steps\": [\"step 1\", \"step 2\", ...]}\n\n"
         f"User goal: {goal}"
@@ -180,10 +184,13 @@ def _planner_prompt_verify(goal, steps, index, exit_reason, digest):
         "- NEVER delegate, type into, or send the task to any AI assistant, chat app, "
         "IDE, code editor, or coding agent.\n"
         "- Never open Terminal, shells, or run scripts.\n"
+        "- NEVER attempt to solve, drag, click through, or bypass any CAPTCHA, slider, "
+        "or human-verification challenge; if encountered, switch to another site/source.\n"
         "- Keep your internal reasoning very brief (at most 3 short sentences).\n"
         "- Choose one status:\n"
         "  * \"done\": EVERY requirement of the user goal is visibly complete.\n"
-        "  * \"continue\": the current step is visibly complete; move to the next step.\n"
+        "  * \"continue\": ONLY if EVERY part of the current step is ALREADY visibly complete on screen. "
+        "If your note says anything in the current step still needs to be done, you MUST choose \"retry\".\n"
         "  * \"retry\": the current step is NOT complete yet; include a concise tip in \"note\".\n"
         "  * \"replan\": the remaining plan needs updating; supply \"next_steps\" (1-5 short steps).\n"
         "  * \"abort\": impossible or unsafe to continue.\n"
@@ -219,11 +226,14 @@ def _executor_instruction(goal, completed, steps, index, tip=""):
 
 
 class _ProxyLink:
-    """Suppress intermediate Executor done!/fail! signals from reaching the client."""
+    """Suppress intermediate Executor done!/fail! and deduplicate guard checks per action ID."""
 
     def __init__(self, inner, owner):
         self._inner = inner
         self._owner = owner
+        # Cache final-action decisions by action number n because Session._send()
+        # retransmits self.acts[-3:] on every streaming update.
+        self._decisions = {}
 
     def __getattr__(self, name):
         return getattr(self._inner, name)
@@ -232,12 +242,20 @@ class _ProxyLink:
         if kind == wire.TOKENS and self._owner._suppress_terminal:
             rewritten = []
             for n, frame, fin, text in wire.parse_tokens(data):
-                if fin and re.search(r"«\s*(?:done|fail|answer)!", text):
-                    rewritten.append((n, frame, True, b"\xc2\xabnoop!\xc2\xbb"))
-                elif fin and self._owner._should_block_program(text):
-                    rewritten.append((n, frame, True, b"\xc2\xabnoop!\xc2\xbb"))
-                else:
-                    rewritten.append((n, frame, fin, text.encode()))
+                if fin:
+                    if n not in self._decisions:
+                        if re.search(r"«\s*(?:done|fail|answer)!", text):
+                            self._decisions[n] = "suppress"
+                        elif self._owner._should_block_program(text):
+                            self._decisions[n] = "suppress"
+                        else:
+                            self._decisions[n] = "allow"
+                        if len(self._decisions) > 128:
+                            self._decisions.pop(next(iter(self._decisions)))
+                    if self._decisions[n] == "suppress":
+                        rewritten.append((n, frame, True, b"\xc2\xabnoop!\xc2\xbb"))
+                        continue
+                rewritten.append((n, frame, fin, text.encode()))
             if rewritten:
                 return self._inner.send(kind, wire.tokens(rewritten))
         return self._inner.send(kind, data)
@@ -264,6 +282,8 @@ class PlannerSession(mlx.Session):
         self._last_sig = None
         self._last_view = None
         self._repeat_no_change = 0
+        self._same_action_streak = 0
+        self._oob_streak = 0
         self._guard_notice = ""
         self._blocked_prefixes = tuple(
             p.lower() for p in o.get("blocked_apps", DEFAULT_BLOCKED_PREFIXES)
@@ -295,10 +315,13 @@ class PlannerSession(mlx.Session):
         self._last_sig = None
         self._last_view = None
         self._repeat_no_change = 0
+        self._same_action_streak = 0
+        self._oob_streak = 0
 
     def _should_block_program(self, program):
         oob = _out_of_bounds_point(program, self.units)
         if oob is not None:
+            self._oob_streak += 1
             self._guard_notice = (
                 f"Blocked: coordinate {oob[0]},{oob[1]} is outside valid pixel bounds "
                 f"0..{int(self.units[0])}, 0..{int(self.units[1])}. Use pixel coordinates "
@@ -307,6 +330,7 @@ class PlannerSession(mlx.Session):
             self.log.append(dict(out_of_bounds=1, at=session.now()))
             print(f"[planner] OOB blocked {program[:60]!r} vs units={self.units}", flush=True)
             return True
+        self._oob_streak = 0
         bundle = self._frontmost_fn()
         if _is_blocked_action(program, bundle, self._blocked_prefixes):
             self._guard_notice = (
@@ -354,15 +378,25 @@ class PlannerSession(mlx.Session):
         return f"{base}\n" + "\n".join(notes) if base else "\n".join(notes)
 
     async def _ask_planner(self, frame, prompt_text):
-        """Run one isolated effort='low' reasoning pass on the current frame."""
+        """Run one isolated reasoning pass on the current frame, with 1 fast JSON retry."""
+        for attempt, effort in enumerate(("low", "off")):
+            parsed = await self._run_planner_once(
+                frame,
+                prompt_text if attempt == 0 else prompt_text + "\nOutput ONLY the JSON object now.",
+                effort=effort,
+            )
+            if parsed is not None or self.closed:
+                return parsed
+        return None
+
+    async def _run_planner_once(self, frame, prompt_text, *, effort):
+        """Execute a single unconstrained Planner generation on an isolated KV dict."""
         import models
 
         pctx = session.Context(self.frames)
-        # Keep the prompt minimal and unconstrained by RIL grammar so Planner
-        # can reason briefly and emit clean JSON.
         models.configure(pctx, "qwen4", {
             "sizes": self.o.get("sizes", [[1280, 736]]),
-            "effort": "low",
+            "effort": effort,
             "words": True,
             "system": "You are a concise, visual-evidence-driven desktop GUI planner.",
         })
@@ -375,8 +409,8 @@ class PlannerSession(mlx.Session):
 
         stream = self.engine.generate(
             ids, at, self.planner_prefixes, "planner", MAX_PLANNER_TOKENS,
-            sample=dict(temperature=0.2, top_p=0.95, top_k=20),
-            never=None, effort="low", grammar=False, check=check,
+            sample=dict(temperature=0.2 if effort != "off" else 0.0, top_p=0.95, top_k=20),
+            never=None, effort=effort, grammar=False, check=check,
         )
         run = self.loop.run_in_executor
         chunks = []
@@ -402,7 +436,7 @@ class PlannerSession(mlx.Session):
         ms = session.now() - t0
         self.log.append(dict(planner_ms=ms, planner_tokens=tokens, at=session.now()))
         parsed = _extract_json(text)
-        print(f"[planner] {tokens} tok in {ms:.0f} ms (json={'ok' if parsed else 'missing'})", flush=True)
+        print(f"[planner] ({effort}) {tokens} tok in {ms:.0f} ms (json={'ok' if parsed else 'missing'})", flush=True)
         return parsed
 
     def _emit_final(self, frame, kind, note):
@@ -526,9 +560,14 @@ class PlannerSession(mlx.Session):
         text = row.get("text", "")
         sig = _action_signature(text)
         if sig is not None:
-            if _same_action(self._last_sig, sig) and f is not None and f.view == self._last_view:
-                self._repeat_no_change += 1
+            if _same_action(self._last_sig, sig):
+                self._same_action_streak += 1
+                if f is not None and f.view == self._last_view:
+                    self._repeat_no_change += 1
+                else:
+                    self._repeat_no_change = 1
             else:
+                self._same_action_streak = 1
                 self._repeat_no_change = 1
             self._last_sig = sig
             self._last_view = f.view if f is not None else self._last_view
@@ -543,9 +582,15 @@ class PlannerSession(mlx.Session):
             exit_reason = "fail"
         elif re.search(r"«\s*answer!", text):
             exit_reason = "answer"
+        elif self._oob_streak >= EARLY_VERIFY_OOB:
+            exit_reason = "repeated_oob"
+            self.log.append(dict(early_verify=self._oob_streak, at=session.now()))
         elif self._repeat_no_change >= self.early_verify_repeats:
             exit_reason = "repeated_no_change"
             self.log.append(dict(early_verify=self._repeat_no_change, at=session.now()))
+        elif self._same_action_streak >= EARLY_VERIFY_SAME_ACTION:
+            exit_reason = "repeated_same_action"
+            self.log.append(dict(early_verify=self._same_action_streak, at=session.now()))
         elif self.step_turns >= self.max_step_turns:
             exit_reason = "turn_budget"
 

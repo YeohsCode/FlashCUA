@@ -332,32 +332,77 @@ final class Hands {
               settable.boolValue else { return false }
         return AXUIElementSetAttributeValue(focused, kAXSelectedTextAttribute as CFString, text as CFString) == .success
     }
+    /// 临时将系统输入源切换到 ASCII 键盘（如 ABC），避免激活中的中文拼音输入法
+    /// （如 SCIM.ITABC）把 CGEvent virtualKey 0 (A) 吞掉或转成拼音；执行完立即切回原输入源。
+    /// Carbon TIS API 必须在主线程调用，因此用 DispatchQueue.main.sync 封装。
+    private func withASCIIInputSource(_ body: () -> Void) {
+        var original: TISInputSource?
+        var switched = false
+        func prepare() {
+            guard let current = TISCopyCurrentKeyboardInputSource()?.takeRetainedValue() else { return }
+            if let prop = TISGetInputSourceProperty(current, kTISPropertyInputSourceIsASCIICapable) {
+                let capable = Unmanaged<CFBoolean>.fromOpaque(prop).takeUnretainedValue()
+                if CFBooleanGetValue(capable) { return }
+            }
+            let filter = [
+                kTISPropertyInputSourceCategory as String: kTISCategoryKeyboardInputSource as Any,
+                kTISPropertyInputSourceIsASCIICapable as String: true,
+                kTISPropertyInputSourceIsSelectCapable as String: true,
+            ] as CFDictionary
+            guard let list = TISCreateInputSourceList(filter, false)?.takeRetainedValue() as? [TISInputSource],
+                  let target = list.first else { return }
+            original = current
+            if TISSelectInputSource(target) == noErr {
+                switched = true
+            }
+        }
+        func restore() {
+            if switched, let original {
+                _ = TISSelectInputSource(original)
+            }
+        }
+        if Thread.isMainThread { prepare() } else { DispatchQueue.main.sync { prepare() } }
+        if switched { gap(60) }
+        defer {
+            if switched {
+                gap(30)
+                if Thread.isMainThread { restore() } else { DispatchQueue.main.sync { restore() } }
+            }
+        }
+        body()
+    }
     private func type(_ t: String) {
         for line in t.split(separator: "\n", omittingEmptySubsequences: false).enumerated() {
             guard inputCurrent else { rejected = true; return }
             if line.offset > 0 { tap(CGKeyCode(kVK_Return), []) }
             let segment = String(line.element)
             if segment.isEmpty { continue }
-            // 非 ASCII 文本（如中文）优先走无障碍直写，绕开中文输入法吞字；
-            // 不影响用户剪贴板，且在不支持 kAXSelectedTextAttribute 的控件上自动回退。
-            if segment.contains(where: { !$0.isASCII }), insertUnicodeViaAX(segment) {
+            let hasUnicode = segment.contains(where: { !$0.isASCII })
+            // 非 ASCII 文本（如中文）优先走无障碍直写，不碰用户剪贴板；
+            // 若目标控件（如 Safari/WebKit 或部分富文本编辑器）不支持 AX 写入，
+            // 则临时切到系统 ASCII 输入源再用私有事件源逐字符发送 Unicode，完后切回原输入源。
+            if hasUnicode, insertUnicodeViaAX(segment) {
                 gap(8)
                 continue
             }
             if rejected { return }
-            // 统一逐字符发送完整 UTF-16 grapheme，避免 batch 20 在 Keynote/PowerPoint
-            // 等富文本控件里丢字或乱序；使用私有事件源避免修饰键干扰。
-            // 注：macOS 上 kVK_ANSI_A 的键码正是 0，在中文输入法下仅作兜底路径。
-            for c in segment {
-                guard inputCurrent else { rejected = true; return }
-                let scalars = Array(c.utf16)
-                for down in [true, false] {
-                    let event = CGEvent(keyboardEventSource: unicodeSrc ?? src, virtualKey: 0, keyDown: down)
-                    event?.flags = []
-                    event?.keyboardSetUnicodeString(stringLength: scalars.count, unicodeString: scalars)
-                    post(event)
+            func sendChars() {
+                for c in segment {
+                    guard inputCurrent else { rejected = true; return }
+                    let scalars = Array(c.utf16)
+                    for down in [true, false] {
+                        let event = CGEvent(keyboardEventSource: unicodeSrc ?? src, virtualKey: 0, keyDown: down)
+                        event?.flags = []
+                        event?.keyboardSetUnicodeString(stringLength: scalars.count, unicodeString: scalars)
+                        post(event)
+                    }
+                    gap(hasUnicode ? 6 : 4)
                 }
-                gap(4)
+            }
+            if hasUnicode {
+                withASCIIInputSource(sendChars)
+            } else {
+                sendChars()
             }
         }
     }

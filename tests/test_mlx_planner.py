@@ -209,6 +209,39 @@ class PlannerTests(unittest.IsolatedAsyncioTestCase):
         finally:
             s.closed = True
 
+    async def test_proxy_deduplicates_oob_and_retries_invalid_planner_json(self):
+        # First planner call returns malformed text; retry with effort='off' succeeds.
+        planner_replies = [
+            "broken non-json",
+            json.dumps({"steps": ["Single step"]}),
+            json.dumps({"status": "done", "note": "ok"}),
+        ]
+        executor_replies = ["click!230,778»"]
+        engine = FakeEngine(self.worker, planner_replies, executor_replies)
+        link = RecordingLink()
+        cls, frames = mlx.bind(engine, {"planner": True})
+        s = cls(engine, link, frames, {
+            "planner": True, "small": [], "frontmost_fn": lambda: "com.apple.Finder",
+        })
+        try:
+            # Simulate Session._send() retransmitting the same finished action id 3 times.
+            packet = wire.tokens([(99, 1, True, b"\xc2\xabclick!230,778\xc2\xbb")])
+            s.link.send(wire.TOKENS, packet)
+            s.link.send(wire.TOKENS, packet)
+            s.link.send(wire.TOKENS, packet)
+            self.assertEqual(sum(r.get("out_of_bounds", 0) for r in s.log), 1)
+            self.assertEqual(s._oob_streak, 1)
+
+            f1 = session.Frame(1, 100, 64, 32, 0, "f1", (), 200, view=1, raw=bytes(6144))
+            s.latest = f1
+            s._say(0, 0, "Retry JSON")
+            await s._plan_initial(f1)
+            self.assertEqual(s.steps, ["Single step"])
+            planner_calls = [c for c in engine.calls if c[0] == "planner"]
+            self.assertEqual([c[1] for c in planner_calls], ["low", "off"])
+        finally:
+            s.closed = True
+
 
 if __name__ == "__main__":
     unittest.main()
