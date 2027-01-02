@@ -90,6 +90,11 @@ class PlannerTests(unittest.IsolatedAsyncioTestCase):
             _extract_json('```json\n{"steps": ["第一步", "第二步"]\n```'),
             {"steps": ["第一步", "第二步"]},
         )
+        # Nested structured {step, app} objects missing outer "}".
+        self.assertEqual(
+            _extract_json('```json\n{\n  "steps": [\n    {"step": "搜数据", "app": "com.google.chrome"},\n    {"step": "画图", "app": "com.microsoft.Excel"}\n  ]\n```'),
+            {"steps": [{"step": "搜数据", "app": "com.google.chrome"}, {"step": "画图", "app": "com.microsoft.Excel"}]},
+        )
         a = _action_signature("«click!100,200»")
         b = _action_signature("«click!105,198»")
         c = _action_signature("«click!300,200»")

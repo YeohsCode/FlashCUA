@@ -90,8 +90,33 @@ def _is_blocked_action(program, bundle, blocked_prefixes):
     return False
 
 
+def _close_json_stack(raw):
+    """Append missing closing brackets/braces outside JSON strings (at most 2)."""
+    stack = []
+    in_str = False
+    esc = False
+    for ch in raw:
+        if in_str:
+            if esc:
+                esc = False
+            elif ch == "\\":
+                esc = True
+            elif ch == '"':
+                in_str = False
+            continue
+        if ch == '"':
+            in_str = True
+        elif ch in "{[":
+            stack.append("}" if ch == "{" else "]")
+        elif ch in "}]" and stack and stack[-1] == ch:
+            stack.pop()
+    if in_str or not (1 <= len(stack) <= 2):
+        return None
+    return raw.rstrip().rstrip(",") + "".join(reversed(stack))
+
+
 def _extract_json(text):
-    """Return the first JSON object emitted after </think>, repairing a single missing closing brace."""
+    """Return the first JSON object emitted after </think>, repairing up to 2 missing closing delimiters."""
     body = text.rpartition("</think>")[2].strip() if "</think>" in text else text.strip()
     fenced = re.search(r"```(?:json)?\s*(\{.*?)(?:```|$)", body, re.DOTALL)
     candidates = [fenced.group(1).strip()] if fenced else []
@@ -103,11 +128,10 @@ def _extract_json(text):
         candidates.append(body[start:].strip())
     for raw in candidates:
         attempts = [raw]
-        # Model occasionally closes the inner JSON array ("]") and drops the outer "}".
-        if raw.startswith("{") and raw.rstrip().endswith("]"):
-            missing = raw.count("{") - raw.count("}")
-            if 1 <= missing <= 2:
-                attempts.append(raw.rstrip() + ("}" * missing))
+        if raw.startswith("{"):
+            repaired = _close_json_stack(raw)
+            if repaired:
+                attempts.append(repaired)
         for item in attempts:
             try:
                 data = json.loads(item)

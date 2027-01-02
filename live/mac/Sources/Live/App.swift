@@ -73,6 +73,7 @@ import SwiftUI
             ears.duplex = audio
         }
         hands = Hands(area: { [eyes] in eyes.area }, pid: testWindow, dry: local?.execute == false, pointerOnly: local != nil || testWindow != nil)
+        hands.allowKeys = testWindow != nil && local?.execute != false
         if desktop, let names = opt("allow-apps") {
             hands.allowedApps = Set(names.lowercased().split(separator: ",").map(String.init))
             NSWorkspace.shared.notificationCenter.addObserver(forName: NSWorkspace.didActivateApplicationNotification,
@@ -88,16 +89,18 @@ import SwiftUI
             }
         }
         let d = UserDefaults.standard
-        if let boundApp {
+        if let _ = boundApp {
             hands.window = { [eyes] in eyes.window }
-            hands.canPost = { !boundApp.isTerminated && WindowBinding.inBackground(boundApp.processIdentifier) }
+            hands.canPost = { [weak self] in
+                guard let active = self?.boundApp else { return false }
+                return !active.isTerminated && WindowBinding.inBackground(active.processIdentifier)
+            }
             let center = NSWorkspace.shared.notificationCenter
             for name in [NSWorkspace.didActivateApplicationNotification, NSWorkspace.didTerminateApplicationNotification] {
                 center.addObserver(forName: name, object: nil, queue: .main) { [weak self] note in
-                    guard let app = note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication,
-                          app == boundApp else { return }
+                    guard let app = note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication else { return }
                     MainActor.assumeIsolated {
-                        guard let self, self.state != .off else { return }
+                        guard let self, let active = self.boundApp, app == active, self.state != .off else { return }
                         self.toggle()
                         self.problem = "Paused. The target left the background."
                     }
@@ -368,6 +371,44 @@ import SwiftUI
             self.toggle()
             self.problem = "Paused. A different application took focus."
         } }
+        s.onBindWindow = { [weak s] bid in Task { @MainActor in
+            guard let s, self.session === s, self.local?.omni != true else { return }
+            let blocked = ["com.openai.", "com.google.antigravity", "ai.opencode.", "com.todesktop.230313mzl4w4u92", "com.microsoft.vscode", "dev.zed.zed", "com.apple.dt.xcode", "com.jetbrains.", "com.apple.terminal", "com.googlecode.iterm2", "dev.warp.warp", "com.mitchellh.ghostty", "com.apple.scripteditor2", "com.apple.systempreferences", "com.apple.keychainaccess"]
+            let lower = bid.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            guard !lower.isEmpty, !blocked.contains(where: { lower.hasPrefix($0) }) else {
+                s.ctrl(["bound_window": lower, "bound_ok": false, "reason": "protected"])
+                return
+            }
+            var target = NSWorkspace.shared.runningApplications.first {
+                ($0.bundleIdentifier?.lowercased() ?? "") == lower && !$0.isTerminated && $0.activationPolicy == .regular
+            }
+            if target == nil {
+                target = await WindowBinding.resolve(lower)
+            }
+            guard let app = target, !app.isTerminated,
+                  let actual = app.bundleIdentifier?.lowercased(),
+                  !blocked.contains(where: { actual.hasPrefix($0) }) else {
+                s.ctrl(["bound_window": lower, "bound_ok": false, "reason": "not_found"])
+                return
+            }
+            do {
+                self.hands.drop(keepEditing: false)
+                self.eyes.stop()
+                try await self.eyes.start(window: app.processIdentifier)
+                self.boundApp = app
+                self.hands.rebind(pid: app.processIdentifier,
+                                  window: { [eyes = self.eyes] in eyes.window },
+                                  canPost: { !app.isTerminated && WindowBinding.inBackground(app.processIdentifier) })
+                s.resetWindowFrames()
+                Overlay.shared.cover(self.eyes.area)
+                Overlay.shared.working(self.state == .working)
+                s.ctrl(["bound_window": actual, "bound_ok": true])
+                FileHandle.standardError.write(Data("gui bound window \(actual) pid=\(app.processIdentifier)\n".utf8))
+            } catch {
+                s.ctrl(["bound_window": actual, "bound_ok": false, "reason": "capture_failed"])
+                FileHandle.standardError.write(Data("gui bind failed \(actual): \(error)\n".utf8))
+            }
+        } }
         s.onBlocked = { [weak s] in Task { @MainActor in
             guard let s, self.session === s, self.desktop else { return }
             self.stopped = true
@@ -406,6 +447,9 @@ import SwiftUI
             }
         }
         s.start()
+        if let boundApp, let bid = boundApp.bundleIdentifier?.lowercased(), !bid.isEmpty {
+            s.ctrl(["bound_window": bid, "bound_ok": true])
+        }
         s.ctrl(["after_action": true])
         if local?.hasMicrophone == true {
             if listening { hear() } else { s.microphone(false) }
@@ -724,7 +768,17 @@ final class KeyPanel: NSPanel { override var canBecomeKey: Bool { true } }
         }
         if let argument = opt("window") {
             Task { @MainActor in
-                guard let target = await WindowBinding.resolve(argument),
+                let lower = argument.lowercased()
+                var resolved = pid_t(argument).flatMap { $0 > 1 && $0 != getpid() ? NSRunningApplication(processIdentifier: $0) : nil }
+                if resolved == nil {
+                    resolved = NSWorkspace.shared.runningApplications.first {
+                        ($0.bundleIdentifier?.lowercased() ?? "") == lower && !$0.isTerminated && $0.activationPolicy == .regular
+                    }
+                }
+                if resolved == nil {
+                    resolved = await WindowBinding.resolve(argument)
+                }
+                guard let target = resolved,
                       target.activationPolicy == .regular, !target.isTerminated else {
                     fail("Select one running GUI app by PID, or an installed app by bundle ID")
                 }
