@@ -16,6 +16,7 @@ import re
 import subprocess
 import sys
 import threading
+from pathlib import Path
 
 import session
 import wire
@@ -184,11 +185,49 @@ def _planner_prompt_plan(goal):
     )
 
 
-def _planner_prompt_verify(goal, steps, index, exit_reason, digest):
+def _read_ax_hints(units, blocked_prefixes, limit=25):
+    """Query read-only interactive AX controls via Live CLI for the frontmost non-protected window."""
+    if not units or len(units) != 2:
+        return []
+    bundle = _frontmost_bundle()
+    if not bundle or any(bundle.startswith(p) for p in blocked_prefixes):
+        return []
+    binary = Path(__file__).resolve().parents[1] / "mac" / ".build" / "release" / "Live"
+    if not binary.is_file():
+        return []
+    cmd = [
+        str(binary), "ax",
+        "--units", f"{int(units[0])}x{int(units[1])}",
+        "--blocked", ",".join(blocked_prefixes),
+        "--max", str(int(limit)),
+    ]
+    try:
+        out = subprocess.run(cmd, capture_output=True, text=True, timeout=0.8, check=False).stdout.strip()
+        data = json.loads(out) if out else []
+        if not isinstance(data, list):
+            return []
+        return [
+            item for item in data[:limit]
+            if isinstance(item, dict) and "x" in item and "y" in item
+        ]
+    except (OSError, subprocess.SubprocessError, ValueError):
+        return []
+
+
+def _planner_prompt_verify(goal, steps, index, exit_reason, digest, ax_controls=None):
     done = steps[:index]
     current = steps[index] if index < len(steps) else "(none)"
     remaining = steps[index + 1:]
     history_text = "; ".join(digest) if digest else "(no actions yet)"
+    controls_block = ""
+    if ax_controls:
+        compact = json.dumps(ax_controls, ensure_ascii=False)
+        controls_block = (
+            "\nVisible interactive controls in frontmost window (pixel coords): "
+            f"{compact}\n"
+            "If one of these controls matches the stuck target, mention its exact label and "
+            "pixel coordinates in \"note\"."
+        )
     return (
         "You are verifying progress on a desktop GUI task from the latest screenshot.\n"
         "Rules:\n"
@@ -216,7 +255,7 @@ def _planner_prompt_verify(goal, steps, index, exit_reason, digest):
         f"Current step ({index + 1}/{len(steps)}): {current}\n"
         f"Remaining steps: {json.dumps(remaining, ensure_ascii=False)}\n"
         f"Executor stopped because: {exit_reason}\n"
-        f"Recent executor actions: {history_text}"
+        f"Recent executor actions: {history_text}{controls_block}"
     )
 
 
@@ -316,6 +355,7 @@ class PlannerSession(mlx.Session):
             p.lower() for p in o.get("blocked_apps", DEFAULT_BLOCKED_PREFIXES)
         )
         self._frontmost_fn = o.get("frontmost_fn", _frontmost_bundle)
+        self._ax_hints_fn = o.get("ax_hints_fn", _read_ax_hints)
         self.max_step_turns = int(o.get("max_step_turns", MAX_STEP_TURNS))
         self.max_step_retries = int(o.get("max_step_retries", MAX_STEP_RETRIES))
         self.max_replans = int(o.get("max_replans", MAX_REPLANS))
@@ -530,9 +570,21 @@ class PlannerSession(mlx.Session):
         print(f"[planner] PLAN ({len(steps)} steps): {steps}", flush=True)
 
     async def _verify_step(self, frame, exit_reason):
+        ax_controls = []
+        if exit_reason in ("repeated_no_change", "repeated_same_action", "turn_budget"):
+            bundle = self._frontmost_fn()
+            if bundle and not any(bundle.startswith(p) for p in self._blocked_prefixes):
+                ax_controls = await self.loop.run_in_executor(
+                    None, self._ax_hints_fn, self.units, self._blocked_prefixes
+                )
+                if ax_controls:
+                    self.log.append(dict(ax_hints=len(ax_controls), at=session.now()))
+                    print(f"[planner] AX hints attached: {len(ax_controls)} controls", flush=True)
         data = await self._ask_planner(
             frame,
-            _planner_prompt_verify(self.goal, self.steps, self.step_index, exit_reason, self.step_digest),
+            _planner_prompt_verify(
+                self.goal, self.steps, self.step_index, exit_reason, self.step_digest, ax_controls=ax_controls
+            ),
         )
         status = str((data or {}).get("status", "retry")).strip().lower()
         note = str((data or {}).get("note", "")).strip()

@@ -338,6 +338,61 @@ class PlannerTests(unittest.IsolatedAsyncioTestCase):
         )
         self.assertIn("different control or keyboard shortcut", verify_p)
 
+    async def test_ax_hints_injected_only_for_unprotected_apps_when_stuck(self):
+        import server
+        from backends.mlx_planner import _planner_prompt_verify
+        controls = [{"role": "button", "label": "No", "x": 763, "y": 211}]
+        prompt = _planner_prompt_verify("Make chart", ["Dismiss"], 0, "repeated_same_action", [], ax_controls=controls)
+        self.assertIn("Visible interactive controls", prompt)
+        self.assertIn('"label": "No"', prompt)
+        self.assertEqual(server.timings([{"ax_hints": 1, "secret": "x"}]), [{"ax_hints": 1}])
+
+        called = []
+        planner_replies = [
+            json.dumps({"steps": ["Dismiss banner"]}),
+            json.dumps({"status": "retry", "note": "click No at 763,211"}),
+        ]
+        executor_replies = ["click!975,208»"]
+        engine = FakeEngine(self.worker, planner_replies, executor_replies)
+        link = RecordingLink()
+        cls, frames = mlx.bind(engine, {"planner": True})
+
+        def fake_ax(units, blocked):
+            called.append((units, bool(blocked)))
+            return controls
+
+        s = cls(engine, link, frames, {
+            "planner": True, "small": [], "max_step_turns": 1,
+            "frontmost_fn": lambda: "com.microsoft.excel",
+            "ax_hints_fn": fake_ax,
+        })
+        try:
+            f1 = session.Frame(1, 100, 64, 32, 0, "f1", (), 200, view=1, raw=bytes(6144))
+            s.latest = f1
+            s._say(0, 0, "Make chart")
+            await s.turn(f1)
+            self.assertEqual(len(called), 1)
+            self.assertEqual(sum(r.get("ax_hints", 0) for r in s.log), 1)
+        finally:
+            s.closed = True
+
+        # Protected app must never invoke ax_hints_fn.
+        called.clear()
+        engine2 = FakeEngine(self.worker, list(planner_replies), list(executor_replies))
+        s2 = cls(engine2, RecordingLink(), frames, {
+            "planner": True, "small": [], "max_step_turns": 1,
+            "frontmost_fn": lambda: "com.openai.codex",
+            "ax_hints_fn": fake_ax,
+        })
+        try:
+            f1 = session.Frame(1, 100, 64, 32, 0, "f1", (), 200, view=1, raw=bytes(6144))
+            s2.latest = f1
+            s2._say(0, 0, "Make chart")
+            await s2.turn(f1)
+            self.assertEqual(called, [])
+        finally:
+            s2.closed = True
+
 
 if __name__ == "__main__":
     unittest.main()

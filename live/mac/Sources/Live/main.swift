@@ -15,6 +15,15 @@ if mode == "access" {
     print("screen=\(CGPreflightScreenCaptureAccess()) accessibility=\(AXIsProcessTrusted()) microphone=\(Ears.microphoneStatus)")
     exit(0)
 }
+if mode == "ax" {
+    // 仅输出当前前景非受保护窗口的只读交互控件及模型像素坐标（用于卡住时辅助 Planner）。
+    let parts = (opt("units") ?? "1279x735").split(separator: "x").compactMap { Double($0) }
+    let units = parts.count == 2 ? (parts[0], parts[1]) : (1279.0, 735.0)
+    let blocked = (opt("blocked") ?? "").split(separator: ",").map { $0.trimmingCharacters(in: .whitespaces).lowercased() }.filter { !$0.isEmpty }
+    let limit = max(1, min(60, Int(num("max", 25))))
+    print(AXHint.dumpJSON(units: units, blockedPrefixes: blocked, maxItems: limit))
+    exit(0)
+}
 if Bundle.main.bundleIdentifier == "dev.openlive.mac.preview" || opt("endpoint") != nil || args.contains("--desktop") {
     guard LocalEndpoint.validLaunch(mode: mode, arguments: args) else {
         fail("Expected app (--desktop | --window <PID or bundle ID>) --endpoint <absolute path>")
