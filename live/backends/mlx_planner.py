@@ -210,11 +210,11 @@ def _planner_prompt_plan(goal):
     )
 
 
-def _read_ax_hints(units, blocked_prefixes, limit=25):
-    """Query read-only interactive AX controls via Live CLI for the frontmost non-protected window."""
+def _read_ax_hints(units, blocked_prefixes, limit=25, target_app=None):
+    """Query read-only interactive AX controls via Live CLI for a non-protected window."""
     if not units or len(units) != 2:
         return []
-    bundle = _frontmost_bundle()
+    bundle = (target_app or "").strip().lower() if target_app else _frontmost_bundle()
     if not bundle or any(bundle.startswith(p) for p in blocked_prefixes):
         return []
     binary = Path(__file__).resolve().parents[1] / "mac" / ".build" / "release" / "Live"
@@ -226,6 +226,8 @@ def _read_ax_hints(units, blocked_prefixes, limit=25):
         "--blocked", ",".join(blocked_prefixes),
         "--max", str(int(limit)),
     ]
+    if target_app:
+        cmd.extend(["--app", bundle])
     try:
         out = subprocess.run(cmd, capture_output=True, text=True, timeout=0.8, check=False).stdout.strip()
         data = json.loads(out) if out else []
@@ -364,6 +366,7 @@ class PlannerSession(mlx.Session):
         self.steps = []
         self.step_apps = []
         self._bound_app = ""
+        self._bound_confirmed = False
         self.step_index = 0
         self.completed_steps = []
         self.step_tip = ""
@@ -388,6 +391,19 @@ class PlannerSession(mlx.Session):
         self.max_replans = int(o.get("max_replans", MAX_REPLANS))
         self.early_verify_repeats = int(o.get("early_verify_repeats", EARLY_VERIFY_REPEATS))
         super().__init__(engine, proxy, frames, o)
+
+    def _control(self, t, m):
+        if "bound_window" in m:
+            bid = str(m.get("bound_window") or "").strip().lower()
+            ok = bool(m.get("bound_ok"))
+            if ok and bid and not any(bid.startswith(p) for p in self._blocked_prefixes):
+                self._bound_app = bid
+                self._bound_confirmed = True
+                print(f"[planner] BOUND confirmed -> {bid}", flush=True)
+            else:
+                self._bound_confirmed = False
+                print(f"[planner] BOUND failed -> {bid} ({m.get('reason', '')})", flush=True)
+        super()._control(t, m)
 
     def _say(self, t, t_mac, text):
         cleaned = text.strip()
@@ -446,7 +462,12 @@ class PlannerSession(mlx.Session):
             print(f"[planner] OOB blocked {program[:60]!r} vs units={self.units}", flush=True)
             return True
         self._oob_streak = 0
-        bundle = self._frontmost_fn()
+        # 在已确认绑定后台非受保护窗口（postToPid 隔离模式）时，校验绑定目标本身，
+        # 不应因为用户在前台正常使用 Antigravity/Codex 而误杀发往后台 Chrome/Excel 的动作。
+        if self._bound_confirmed and self._bound_app:
+            bundle = self._bound_app
+        else:
+            bundle = self._frontmost_fn()
         if _is_blocked_action(program, bundle, self._blocked_prefixes):
             self._guard_notice = (
                 f"Blocked: frontmost app ({bundle}) is protected. "
@@ -631,11 +652,17 @@ class PlannerSession(mlx.Session):
     async def _verify_step(self, frame, exit_reason):
         ax_controls = []
         if exit_reason in ("repeated_no_change", "repeated_same_action", "turn_budget"):
-            bundle = self._frontmost_fn()
+            target_app = self._bound_app if self._bound_confirmed and self._bound_app else None
+            bundle = target_app or self._frontmost_fn()
             if bundle and not any(bundle.startswith(p) for p in self._blocked_prefixes):
-                ax_controls = await self.loop.run_in_executor(
-                    None, self._ax_hints_fn, self.units, self._blocked_prefixes
-                )
+                if target_app:
+                    ax_controls = await self.loop.run_in_executor(
+                        None, lambda: self._ax_hints_fn(self.units, self._blocked_prefixes, target_app=target_app)
+                    )
+                else:
+                    ax_controls = await self.loop.run_in_executor(
+                        None, self._ax_hints_fn, self.units, self._blocked_prefixes
+                    )
                 if ax_controls:
                     self.log.append(dict(ax_hints=len(ax_controls), at=session.now()))
                     print(f"[planner] AX hints attached: {len(ax_controls)} controls", flush=True)

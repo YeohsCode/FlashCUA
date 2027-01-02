@@ -429,6 +429,38 @@ class PlannerTests(unittest.IsolatedAsyncioTestCase):
         finally:
             s.closed = True
 
+    async def test_bound_background_app_allows_actions_while_user_uses_protected_foreground(self):
+        engine = FakeEngine(self.worker, [], [])
+        link = RecordingLink()
+        cls, frames = mlx.bind(engine, {"planner": True})
+        seen_targets = []
+
+        def fake_ax(units, blocked, target_app=None):
+            seen_targets.append(target_app)
+            return [{"role": "button", "label": "Reload", "x": 40, "y": 40}]
+
+        s = cls(engine, link, frames, {
+            "planner": True, "small": [],
+            "frontmost_fn": lambda: "com.openai.codex",
+            "ax_hints_fn": fake_ax,
+        })
+        try:
+            # Before binding is confirmed, foreground Codex blocks typing.
+            self.assertTrue(s._should_block_program('«type!"https://example.com"»'))
+            # After client confirms background Chrome binding, targeted actions are allowed.
+            s._control(0, {"bound_window": "com.google.chrome", "bound_ok": True})
+            self.assertFalse(s._should_block_program('«type!"https://example.com"»'))
+            self.assertFalse(s._should_block_program("«key!cmd,l»"))
+            # AX hints query must target background Chrome, not foreground Codex.
+            s.goal = "Search"
+            s.steps = ["Open URL"]
+            s.engine.planner_replies = [json.dumps({"status": "retry", "note": "ok"})]
+            f1 = session.Frame(1, 100, 64, 32, 0, "f1", (), 200, view=1, raw=bytes(6144))
+            await s._verify_step(f1, "turn_budget")
+            self.assertEqual(seen_targets, ["com.google.chrome"])
+        finally:
+            s.closed = True
+
 
 if __name__ == "__main__":
     unittest.main()

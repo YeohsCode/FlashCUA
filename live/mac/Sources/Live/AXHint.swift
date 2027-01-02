@@ -32,9 +32,18 @@ enum AXHint {
         let sheet: Bool
     }
 
-    static func dumpJSON(units: (Double, Double), blockedPrefixes: [String], maxItems: Int = 25) -> String {
-        guard AXIsProcessTrusted(),
-              let app = NSWorkspace.shared.frontmostApplication,
+    static func dumpJSON(units: (Double, Double), blockedPrefixes: [String], maxItems: Int = 25, targetBundle: String? = nil) -> String {
+        guard AXIsProcessTrusted() else { return "[]" }
+        let app: NSRunningApplication?
+        if let raw = targetBundle?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(), !raw.isEmpty {
+            guard !blockedPrefixes.contains(where: { raw.hasPrefix($0) }) else { return "[]" }
+            app = NSWorkspace.shared.runningApplications.first {
+                ($0.bundleIdentifier?.lowercased() ?? "") == raw && !$0.isTerminated
+            }
+        } else {
+            app = NSWorkspace.shared.frontmostApplication
+        }
+        guard let app,
               let bundle = app.bundleIdentifier?.lowercased(),
               !bundle.isEmpty,
               !blockedPrefixes.contains(where: { bundle.hasPrefix($0) }) else {

@@ -21,7 +21,8 @@ if mode == "ax" {
     let units = parts.count == 2 ? (parts[0], parts[1]) : (1279.0, 735.0)
     let blocked = (opt("blocked") ?? "").split(separator: ",").map { $0.trimmingCharacters(in: .whitespaces).lowercased() }.filter { !$0.isEmpty }
     let limit = max(1, min(60, Int(num("max", 25))))
-    print(AXHint.dumpJSON(units: units, blockedPrefixes: blocked, maxItems: limit))
+    let targetApp = opt("app")
+    print(AXHint.dumpJSON(units: units, blockedPrefixes: blocked, maxItems: limit, targetBundle: targetApp))
     exit(0)
 }
 if Bundle.main.bundleIdentifier == "dev.openlive.mac.preview" || opt("endpoint") != nil || args.contains("--desktop") {
@@ -122,13 +123,23 @@ case "run":                                                   // a session witho
     var targetApp: NSRunningApplication?
     if let targetArg = opt("window") {
         var resolved: NSRunningApplication?
-        let resolveSem = DispatchSemaphore(value: 0)
-        Task { @MainActor in
-            resolved = await WindowBinding.resolve(targetArg)
-            resolveSem.signal()
+        if let pid = pid_t(targetArg), pid > 1, pid != getpid() {
+            resolved = NSRunningApplication(processIdentifier: pid)
+        } else {
+            let lower = targetArg.lowercased()
+            resolved = NSWorkspace.shared.runningApplications.first {
+                ($0.bundleIdentifier?.lowercased() ?? "") == lower && !$0.isTerminated
+            }
         }
-        while resolveSem.wait(timeout: .now() + .milliseconds(10)) == .timedOut {
-            RunLoop.main.run(until: Date().addingTimeInterval(0.01))
+        if resolved == nil {
+            let resolveSem = DispatchSemaphore(value: 0)
+            Task { @MainActor in
+                resolved = await WindowBinding.resolve(targetArg)
+                resolveSem.signal()
+            }
+            while resolveSem.wait(timeout: .now() + .milliseconds(10)) == .timedOut {
+                RunLoop.main.run(until: Date().addingTimeInterval(0.01))
+            }
         }
         guard let app = resolved, !app.isTerminated else { fail("could not resolve target window: \(targetArg)") }
         let bid = app.bundleIdentifier?.lowercased() ?? ""
@@ -203,7 +214,11 @@ case "run":                                                   // a session witho
             }
         }
     }
-    s.start(); s.ctrl(["settle_ms": num("settle", 0), "after_action": !args.contains("--free")]); if let x = opt("options"), let o = try? JSONSerialization.jsonObject(with: Data(x.utf8)) { s.ctrl(["options": o]) }; usleep(400_000); if let x = opt("say") { s.say(x) }
+    s.start()
+    if let targetApp, let initialBid = targetApp.bundleIdentifier?.lowercased(), !initialBid.isEmpty {
+        s.ctrl(["bound_window": initialBid, "bound_ok": true])
+    }
+    s.ctrl(["settle_ms": num("settle", 0), "after_action": !args.contains("--free")]); if let x = opt("options"), let o = try? JSONSerialization.jsonObject(with: Data(x.utf8)) { s.ctrl(["options": o]) }; usleep(400_000); if let x = opt("say") { s.say(x) }
     let ears = Ears(); ears.limit = num("limit", 200)
     if let x = opt("hear") {                                   // a sound file instead of the microphone; --mac: the recognizer of this Mac, else the server's
         ears.local = args.contains("--mac"); ears.onPcm = { d, t in s.audio(d, t) }; s.onHeard = { t, _ in print(String(format: "%7.0f  heard: %@", Clock.ms() - t0, t)) }
