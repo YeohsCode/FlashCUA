@@ -82,6 +82,11 @@ class PlannerTests(unittest.IsolatedAsyncioTestCase):
             {"status": "done", "note": "ok"},
         )
         self.assertIsNone(_extract_json("not json at all"))
+        # Model omits the outer "}" after closing the "steps" array inside a fenced block.
+        self.assertEqual(
+            _extract_json('```json\n{"steps": ["第一步", "第二步"]\n```'),
+            {"steps": ["第一步", "第二步"]},
+        )
         a = _action_signature("«click!100,200»")
         b = _action_signature("«click!105,198»")
         c = _action_signature("«click!300,200»")
@@ -283,6 +288,33 @@ class PlannerTests(unittest.IsolatedAsyncioTestCase):
             s.latest = f2
             await s.turn(f2)
             self.assertTrue(s.resting)
+        finally:
+            s.closed = True
+
+    async def test_retry_exhaustion_replans_without_dropping_completed_steps(self):
+        planner_replies = [
+            json.dumps({"steps": ["Step 1", "Step 2"]}),
+            json.dumps({"status": "continue", "note": "step 1 ok"}),
+            json.dumps({"status": "retry", "note": "still stuck"}),
+            json.dumps({"steps": ["Step 2a", "Step 2b"]}),
+        ]
+        executor_replies = ["done!»", "fail!»"]
+        engine = FakeEngine(self.worker, planner_replies, executor_replies)
+        link = RecordingLink()
+        cls, frames = mlx.bind(engine, {"planner": True})
+        s = cls(engine, link, frames, {"planner": True, "small": [], "max_step_retries": 0})
+        try:
+            f1 = session.Frame(1, 100, 64, 32, 0, "f1", (), 200, view=1, raw=bytes(6144))
+            f2 = session.Frame(2, 200, 64, 32, 0, "f2", (), 300, view=2, raw=bytes(6144))
+            s.latest = f1
+            s._say(0, 0, "Complex goal")
+            await s.turn(f1)
+            self.assertEqual(s.completed_steps, ["Step 1"])
+            s.latest = f2
+            await s.turn(f2)
+            self.assertEqual(s.completed_steps, ["Step 1"])
+            self.assertEqual(s.step_index, 1)
+            self.assertEqual(s.steps, ["Step 1", "Step 2a", "Step 2b"])
         finally:
             s.closed = True
 

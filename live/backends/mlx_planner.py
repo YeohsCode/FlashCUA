@@ -88,21 +88,30 @@ def _is_blocked_action(program, bundle, blocked_prefixes):
 
 
 def _extract_json(text):
-    """Return the first JSON object emitted after </think>, if valid."""
+    """Return the first JSON object emitted after </think>, repairing a single missing closing brace."""
     body = text.rpartition("</think>")[2].strip() if "</think>" in text else text.strip()
-    fenced = re.search(r"```(?:json)?\s*(\{.*?\})\s*```", body, re.DOTALL)
-    candidates = [fenced.group(1)] if fenced else []
+    fenced = re.search(r"```(?:json)?\s*(\{.*?)(?:```|$)", body, re.DOTALL)
+    candidates = [fenced.group(1).strip()] if fenced else []
     start = body.find("{")
-    end = body.rfind("}")
-    if start != -1 and end > start:
-        candidates.append(body[start:end + 1])
+    if start != -1:
+        end = body.rfind("}")
+        if end > start:
+            candidates.append(body[start:end + 1])
+        candidates.append(body[start:].strip())
     for raw in candidates:
-        try:
-            data = json.loads(raw)
-        except ValueError:
-            continue
-        if isinstance(data, dict):
-            return data
+        attempts = [raw]
+        # Model occasionally closes the inner JSON array ("]") and drops the outer "}".
+        if raw.startswith("{") and raw.rstrip().endswith("]"):
+            missing = raw.count("{") - raw.count("}")
+            if 1 <= missing <= 2:
+                attempts.append(raw.rstrip() + ("}" * missing))
+        for item in attempts:
+            try:
+                data = json.loads(item)
+            except ValueError:
+                continue
+            if isinstance(data, dict):
+                return data
     return None
 
 
@@ -160,6 +169,7 @@ def _planner_prompt_plan(goal):
         "- NEVER delegate, type into, or send the task to any AI assistant, chat app, "
         "IDE, code editor, or coding agent.\n"
         "- Never open Terminal, shells, or run scripts.\n"
+        "- If a step involves switching apps (e.g., gathering images or data in a browser before editing a document), split it into separate single-app steps.\n"
         "- Keep each step small enough to finish in roughly 5-15 GUI actions.\n"
         "- If the user asks for external data, web info, or images, include explicit "
         "steps to gather/save/insert them with normal desktop apps.\n"
@@ -465,6 +475,28 @@ class PlannerSession(mlx.Session):
         self.needs_plan = False
         print(f"[planner] FINAL {kind}: {note}", flush=True)
 
+    async def _replan_from_progress(self, frame, reason):
+        """Replan remaining work from the current screenshot while keeping completed steps."""
+        prompt = (
+            _planner_prompt_plan(self.goal)
+            + "\n\nProgress context (do NOT restart already completed work visible on screen):\n"
+            + f"- Previously completed steps: {json.dumps(self.completed_steps, ensure_ascii=False)}\n"
+            + f"- Stuck step: {self.steps[self.step_index] if self.step_index < len(self.steps) else '(none)'}\n"
+            + f"- Why it got stuck: {reason or 'multiple retries failed'}\n"
+            + "Return ONLY the remaining short single-app steps needed from the current screenshot."
+        )
+        data = await self._ask_planner(frame, prompt)
+        raw_steps = data.get("steps") if isinstance(data, dict) else None
+        cleaned = [s.strip() for s in (raw_steps or []) if isinstance(s, str) and s.strip()][:MAX_STEPS]
+        if not cleaned:
+            await self._plan_initial(frame)
+            return
+        self.steps = self.completed_steps + cleaned
+        self.step_index = len(self.completed_steps)
+        self.step_tip = reason
+        self._reset_executor_context()
+        print(f"[planner] REPLAN (kept {len(self.completed_steps)} done) -> {cleaned}", flush=True)
+
     async def _plan_initial(self, frame):
         data = await self._ask_planner(frame, _planner_prompt_plan(self.goal))
         raw_steps = data.get("steps") if isinstance(data, dict) else None
@@ -534,7 +566,7 @@ class PlannerSession(mlx.Session):
                     return
                 self.replans += 1
                 self.step_retries = 0
-                await self._plan_initial(frame)
+                await self._replan_from_progress(frame, note)
             else:
                 self._reset_executor_context()
 
